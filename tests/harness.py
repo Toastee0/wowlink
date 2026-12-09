@@ -751,6 +751,7 @@ def main():
     lua2.execute("_xpmax, _invlink = UnitXPMax, GetInventoryItemLink; UnitXPMax = function() return 0 end; GetInventoryItemLink = function() return nil end; time = function() return 1999999999 end")
     g2.WowLink.Snapshot(g2.WowLink)
     assert g2.WowLinkDB.chars["Testchar-Realm"].snapshot.t == good_t, "blank logout kept the last good snapshot"
+    assert g2.WowLinkDB.chars["Testchar-Realm"].snapshotSkipped == 1999999999, "the skipped save is noted"
     # goal slots: a craft goal beside the quest goal, each with its own progress; mode switch and auto mode
     wl2, c2 = g2.WowLink, g2.WowLinkDB.chars["Testchar-Realm"]
     ok, msg = wl2.ImportReply(wl2, json.dumps({"slot": "craft", "title": "Blacksmithing to 200", "steps": [

@@ -623,7 +623,10 @@ def cmd_status(args):
     w = out.append
     age = time.time() - s.get("t", 0)
     w(f"# {key}: level {s.get('level')} {s.get('race', '')} {s.get('class', '')}  (snapshot {ago(s.get('t'))})")
-    if age > 1800:
+    if (c.get("snapshotSkipped") or 0) > (s.get("t") or 0):
+        w(f"!! The save {ago(c['snapshotSkipped'])} came back blank (no gear, no XP: a sync during a loading screen or a"
+          " bad logout), so this is the last good snapshot. Ask for another /wl sync once they're fully in the world.")
+    elif age > 1800:
         w(f"!! Snapshot is {ago(s.get('t'))} old. If they're playing now, ask them to /wl sync first.")
     xp, xpmax = s.get("xp") or 0, s.get("xpMax") or 1
     w(f"XP {xp}/{xpmax} ({100 * xp // max(xpmax, 1)}%), rested {s.get('rested') or 0}  |  money {coins(s.get('money'))}  |  hearth {s.get('hearth')}")

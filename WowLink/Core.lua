@@ -1331,8 +1331,12 @@ function WL:Snapshot()
 	-- blanks: no gear, 0 XP to level, 0 money. Keep the last good snapshot then.
 	local old = self.char.snapshot
 	local empty = (not s.equipment or next(s.equipment) == nil) and (s.xpMax or 0) == 0
-	if empty and old and old.equipment and next(old.equipment) ~= nil then return end
+	if empty and old and old.equipment and next(old.equipment) ~= nil then
+		self.char.snapshotSkipped = time() -- so wl.py can say the snapshot it shows is older than this save
+		return
+	end
 	self.char.snapshot = s
+	self.char.snapshotSkipped = nil
 end
 
 ------------------------------------------------------------------------
