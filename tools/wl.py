@@ -703,7 +703,11 @@ def cmd_status(args):
             w(f"    turn in: {quest_npc_where(ender)} (seen by {ender.get('by')})")
 
     sk = s.get("skills") or []
-    prof = [x for x in sk if x.get("cat") in ("Professions", "Secondary Skills")]
+    prof, seen_prof = [], set()
+    for x in sk:  # Forever reports some skill lines twice
+        if x.get("cat") in ("Professions", "Secondary Skills") and x.get("name") not in seen_prof:
+            seen_prof.add(x.get("name"))
+            prof.append(x)
     if prof:
         w("\n## Professions: " + ", ".join(f"{x['name']} {x.get('rank')}/{x.get('max')}" for x in prof))
     ups = c.get("skillUps") or {}
