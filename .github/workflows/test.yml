@@ -1,0 +1,22 @@
+name: Test
+
+# Syntax-checks the addon's Lua and runs the harness (the real addon files in Lua 5.1
+# against a stubbed WoW API, plus tools/wl.py) on every push and pull request.
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install lupa
+        run: pip install lupa
+      - name: Check Lua
+        run: python tools/wl.py check
+      - name: Harness
+        run: python tests/harness.py
