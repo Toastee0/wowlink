@@ -557,7 +557,9 @@ def stale_verdicts(key, c, names=None):
             out.append((k, False, f"- {label} is equipped, but the verdict says \"{v}\""))
         elif k not in worn and k not in held:
             where = "bags, gear, bank or mail" if inv.get("bank") is not None else "bags, gear or mail (bank not seen)"
-            out.append((k, inv.get("bank") is not None, f"- {label}: not in {where}; \"{v}\""))
+            pasted_only = k not in {str(x) for x in mine}
+            out.append((k, inv.get("bank") is not None and not pasted_only, f"- {label}: not in {where}; \"{v}\""
+                        + (" (pasted in game, so wl.py can't clear it; harmless while the item is gone)" if pasted_only else "")))
     return out
 
 
