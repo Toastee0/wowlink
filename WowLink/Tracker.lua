@@ -94,6 +94,7 @@ local function FootLink(label, tipTitle, tipText, onClick)
 	fs:SetPoint("CENTER")
 	fs:SetText("|cff4fc3f7[" .. label .. "]|r")
 	b:SetSize(fs:GetStringWidth() + 4, 14)
+	b.fs = fs
 	b:SetScript("OnClick", onClick)
 	b:SetScript("OnEnter", function(self)
 		GameTooltip:SetOwner(self, "ANCHOR_LEFT")
@@ -115,6 +116,12 @@ pasteLink:SetPoint("RIGHT", syncLink, "LEFT", -2, 0)
 local copyLink = FootLink("copy", "Copy for your AI",
 	"Copies a report of your progress to paste into ChatGPT, Claude or any AI chat.", function() WL:OpenExport() end)
 copyLink:SetPoint("RIGHT", pasteLink, "LEFT", -2, 0)
+-- Mode switch, shown when there's more than one goal (e.g. quest / craft)
+local modeLink = FootLink("quest", "Switch goal",
+	"Click to show your other goal. Auto mode (/wl automode) switches for you: combat shows the quest goal; resting (inn or city) or opening a crafting profession shows the craft goal.",
+	function() WL:CycleSlot() end)
+modeLink:SetPoint("LEFT", footer, "LEFT", 0, 0)
+local modeText = modeLink.fs
 
 -- Step rows
 local rows = {}
@@ -260,7 +267,19 @@ function WL:Render()
 
 	if not ui.collapsed then
 		y = y - 2
-		footText:SetText(g and ("Goal #" .. tostring(g.id) .. ", " .. Ago(g.updated)) or "")
+		local names = self:SlotNames()
+		footText:ClearAllPoints()
+		if #names > 1 then
+			modeText:SetText("|cffffd100[" .. tostring(self.slot) .. "]|r")
+			modeLink:SetWidth(modeText:GetStringWidth() + 4)
+			modeLink:Show()
+			footText:SetPoint("LEFT", modeLink, "RIGHT", 2, 0)
+			footText:SetText(g and ("#" .. tostring(g.id) .. ", " .. Ago(g.updated)) or "")
+		else
+			modeLink:Hide()
+			footText:SetPoint("LEFT", 0, 0)
+			footText:SetText(g and ("Goal #" .. tostring(g.id) .. ", " .. Ago(g.updated)) or "")
+		end
 		footer:SetWidth(TEXT_W)
 		place(footer, 16)
 	end

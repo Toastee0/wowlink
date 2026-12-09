@@ -57,6 +57,7 @@ local function Item(d)
 	if d.ah then s = s .. " [AH ~" .. Short(d.ah) .. Age(d.ahAge) .. "]" end
 	local st = Stats(d.stats)
 	if st ~= "" then s = s .. ": " .. st end
+	if type(d.fx) == "table" and #d.fx > 0 then s = s .. (st ~= "" and "; " or ": ") .. table.concat(d.fx, "; ") end
 	return s
 end
 
@@ -249,10 +250,20 @@ function WL:ImportReply(text)
 	local g, err2, verdicts = CleanGoal(raw)
 	if not g then return false, err2 end
 	local c = self.char
-	local cur = self:Goal()
-	g.id = math.max(cur and cur.id or 0, c.goalState and c.goalState.id or 0) + 1
+	-- which slot: the one the goal names ("slot": "craft"), else the one on show
+	local slot = type(raw) == "table" and type(raw.slot) == "string" and raw.slot:lower():match("^%a+$")
+	if not slot and type(raw) == "table" and type(raw.goal) == "table" and type(raw.goal.slot) == "string" then
+		slot = raw.goal.slot:lower():match("^%a+$")
+	end
+	slot = slot or (self:ActiveSlot())
+	local cur = self:Slots()[slot]
+	local st = c.goalStates and c.goalStates[slot]
+	g.id = math.max(cur and cur.id or 0, st and st.id or 0) + 1
 	g.updated = time()
-	c.imported = g
+	g.slot = slot
+	c.pasted = c.pasted or {}
+	c.pasted[slot] = g
+	c.slot = slot
 	local nv = 0
 	if verdicts then
 		c.verdicts = c.verdicts or {}
@@ -260,6 +271,7 @@ function WL:ImportReply(text)
 		c.verdictsUpdated = time()
 	end
 	self.lastWaypoint = nil
+	self:ClearWaypoint()
 	self:SyncGoalState()
 	self:Refresh(true)
 	return true, ("Loaded: %s (%d steps%s)"):format(g.title, #g.steps, nv > 0 and (", " .. nv .. " item verdicts") or "")

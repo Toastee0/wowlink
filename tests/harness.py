@@ -29,6 +29,7 @@ local function frame(name)
   f.SetScript = function(self, k, fn) self._scripts[k] = fn end
   f.HookScript = f.SetScript
   f.RegisterEvent = function(self, e) EVENTS[e] = self end
+  f.UnregisterEvent = function(self, e) if EVENTS[e] == self then EVENTS[e] = nil end end
   f.Show = function(self) self._shown = true end
   f.Hide = function(self) self._shown = false end
   f.IsShown = function(self) return self._shown end
@@ -101,6 +102,28 @@ C_Item = {
   GetItemStats = function(link)
     if link:find("6087") then return { ITEM_MOD_AGILITY_SHORT = 5, ITEM_MOD_STAMINA_SHORT = 4, RESISTANCE0_NAME = 74 } end
     return {}
+  end,
+}
+C_SkillInfo = {
+  GetNumSkillLines = function() return 4 end,
+  GetSkillLineInfo = function(i)
+    if i == 1 then return "Weapon Skills", true end
+    if i == 2 then return "Axes", false, nil, 74, 0, 0, 80 end
+    if i == 3 then return "Professions", true end
+    return "Blacksmithing", false, nil, 157, 0, 0, 225
+  end,
+}
+C_TooltipInfo = {
+  GetHyperlink = function(link)
+    if link:find("6087") then
+      return { lines = {
+        { leftText = "Chausses of Westfall" }, { leftText = "74 Armor" }, { leftText = "22 Block" },
+        { leftText = "|cff00ff00Chance on hit: Wounds the target for 60 damage over 30 sec.|r" },
+        { leftText = "Use: Reduces your fall speed for 10 sec. (30 |4Min:Min; Cooldown)" },
+        { leftText = "Sell Price: 12s 34c" },
+      } }
+    end
+    return { lines = {} }
   end,
 }
 C_Container = {
@@ -291,6 +314,10 @@ def main():
     g.FIRE("CHAT_MSG_LOOT", "You receive loot: |cff1eff00|Hitem:6087::::::::14:::::|h[Chausses of Westfall]|h|r.")
     g.FIRE("CHAT_MSG_LOOT", "Bob receives loot: |cff1eff00|Hitem:6087::|h[Chausses of Westfall]|h|r.")
     assert len(g.WowLinkDB.chars["Testchar-Realm"].loot) == 1, "only own loot recorded"
+    g.FIRE("CHAT_MSG_SKILL", "Your skill in Axes has increased to 74.")
+    g.FIRE("CHAT_MSG_SKILL", "Your skill in Axes has increased to 75.")
+    g.FIRE("CHAT_MSG_SKILL", "Something unrelated happened.")
+    assert g.WowLinkDB.chars["Testchar-Realm"].skillUps["Axes"].rank == 75
     g.SlashCmdList.WOWLINK("note stuck finding the Defias hideout")
     tt = g.GameTooltip
     lines = []
@@ -305,6 +332,7 @@ def main():
     report = g.WowLinkTextWindow.edit.text
     assert "You are my World of Warcraft coach" in report and "=== WOWLINK REPORT ===" in report
     assert "Chausses of Westfall #6087" in report and "Agility 5" in report and "|" not in report, report[-800:]
+    assert "Chance on hit: Wounds the target" in report, report[-800:]
     assert "Classic-era rules" in report
     assert "Chausses of Westfall #6087 (Leather LEGS, ilvl 21, req 16) [Bind on Equip, tradeable] [vendor 12s 34c] [AH ~1g 50s, seen 2d ago]" in report, report
     assert "Linen Cloth x4 (AH ~35c each)" in report or "Linen Cloth x10 (AH ~35c each)" in report, report
@@ -340,14 +368,19 @@ def main():
       GetTradeSkillNumReagents = function(i) return 2 end
       GetTradeSkillReagentInfo = function(i, j) if j == 1 then return "Iron Bar", nil, 12, 17 end return "Citrine", nil, 1, 1 end
       GetTradeSkillReagentItemLink = function(i, j) return j == 1 and "|Hitem:3575:0|h[Iron Bar]|h" or "|Hitem:3864:0|h[Citrine]|h" end
+      GetTradeSkillNumMade = function(i) return i == 3 and 2 or 1, i == 3 and 2 or 1 end
+      local byID = Auctionator.API.v1.GetAuctionPriceByItemID
+      Auctionator.API.v1.GetAuctionPriceByItemID = function(c, id)
+        return ({ [3836] = 50000, [3575] = 300, [3864] = 1300 })[id] or byID(c, id) end
     """)
     g.FIRE("TRADE_SKILL_SHOW")
+    assert g.WowLinkDB.prices[3836].p == 50000 and g.WowLinkDB.prices[3575].p == 300, "price book filled from recipes"
     rb = wl_.char.recipes["Blacksmithing"]
     assert rb.rank == 157 and len(rb.list) == 2, "headers skipped"
     helm = rb.list[1]
     assert helm.name == "Green Iron Helm" and helm.diff == "yellow" and helm.id == 3836 and helm.n == 1
     assert helm.reagents[2].name == "Citrine" and helm.reagents[2].id == 3864 and helm.reagents[1].count == 12
-    assert rb.list[2].diff == "gray"
+    assert rb.list[2].diff == "gray" and rb.list[2].made == 2 and helm.made is None
     g.SlashCmdList.WOWLINK("copy")
     assert "Flight paths on Eastern Kingdoms (as of" in g.WowLinkTextWindow.edit.text
     g.SlashCmdList.WOWLINK("copy")
@@ -398,8 +431,134 @@ def main():
     assert g.WAYPOINT is None, "our map pin cleared on completion"
     g.SlashCmdList.WOWLINK("tomtom")
     wl.ToggleStep(wl, 3)  # leave step 3 open (unticked by player) for the checks below
+    # mailbox: read while open (headers + attachments), kept after it closes
+    lua.execute("""
+      GetInboxNumItems = function() return 2, 2 end
+      GetInboxHeaderInfo = function(i)
+        if i == 1 then return nil, nil, "Horde Auction House", "Auction expired: Chausses of Westfall", 0, 0, 29.4, true, false, false end
+        return nil, nil, "Bob", "gold for you", 5000, 0, 3, false, false, false
+      end
+      GetInboxItemLink = function(i, j) if i == 1 and j == 1 then return "|cff1eff00|Hitem:6087::::::::14:::::|h[Chausses of Westfall]|h|r" end end
+      GetInboxItem = function(i, j) return "Chausses of Westfall", 6087, 132592, 1, 2, true end
+    """)
+    assert g.WowLink.char.mail is None
+    g.FIRE("MAIL_SHOW")
+    g.FIRE("MAIL_CLOSED")
+    mail = g.WowLink.char.mail
+    assert mail and len(mail.letters) == 2 and mail.letters[1]["items"][1].id == 6087 and mail.letters[1]["items"][1].n == 1
+    assert mail.letters[2].money == 5000 and mail.letters[2]["from"] == "Bob" and not mail.letters[2]["items"]
+    lua.execute("GetInboxNumItems = function() return 0, 0 end")
+    g.FIRE("MAIL_INBOX_UPDATE")  # closed: must not overwrite
+    assert len(g.WowLink.char.mail.letters) == 2
+    # vendors: stock, prices and location, account-wide, recorded while the merchant window is open
+    lua.execute("""
+      local realUnitName = UnitName
+      UnitName = function(u) if u == "npc" then return "Gryan's Supplier" end return realUnitName(u) end
+      GetMerchantNumItems = function() return 2 end
+      GetMerchantItemInfo = function(i)
+        if i == 1 then return "Chausses of Westfall", 1, 4936, 1, -1, true, true, false end
+        return "Flask of Oil", 2, 120, 5, 3, true, false, false
+      end
+      GetMerchantItemLink = function(i) if i == 1 then return "|cff1eff00|Hitem:6087::::::::14:::::|h[Chausses of Westfall]|h|r" end end
+    """)
+    g.FIRE("MERCHANT_SHOW")
+    g.FIRE("MERCHANT_CLOSED")
+    lua.execute("GetMerchantNumItems = function() return 0 end")
+    g.FIRE("MERCHANT_UPDATE")  # closed: must not overwrite
+    # trainers: what they teach, cost, level and skill requirements
+    lua.execute("""
+      UnitName = function(u) if u == "npc" then return "Harruk" end return "Testchar" end
+      GetNumTrainerServices = function() return 3 end
+      GetTrainerServiceInfo = function(i)
+        return ({ "Arms", "Overpower", "Cleave" })[i], ({ "", "Rank 2", "Rank 1" })[i], ({ "header", "available", "unavailable" })[i]
+      end
+      GetTrainerServiceCost = function(i) return ({ 0, 2000, 3600 })[i] end
+      GetTrainerServiceLevelReq = function(i) return ({ 0, 28, 40 })[i] end
+      GetTrainerServiceSkillReq = function() return nil end
+    """)
+    g.FIRE("TRAINER_SHOW")
+    g.FIRE("TRAINER_CLOSED")
+    tr = g.WowLinkDB.trainers["Harruk @ " + g.GetZoneText()]
+    assert tr and len(tr.list) == 2 and tr.list[1].name == "Overpower" and tr.list[1].group == "Arms", tr
+    assert tr.list[1].cost == 2000 and tr.list[2].state == "unavailable" and tr.list[2].level == 40
+    # Forever's order: name, type, icon
+    lua.execute('GetTrainerServiceInfo = function(i) return ({ "Arms", "Overpower", "Cleave" })[i], ({ "header", "available", "unavailable" })[i], 136246 end')
+    g.FIRE("TRAINER_SHOW")
+    tr = g.WowLinkDB.trainers["Harruk @ " + g.GetZoneText()]
+    assert tr.list[1].state == "available" and tr.list[1].rank is None and tr.list[1].group == "Arms", "Forever argument order"
+    lua.execute('GetTrainerServiceInfo = function(i) return ({ "Arms", "Overpower", "Cleave" })[i], ({ "", "Rank 2", "Rank 1" })[i], ({ "header", "available", "unavailable" })[i] end')
+    g.FIRE("TRAINER_SHOW")
+    g.FIRE("TRAINER_CLOSED")
+    v = g.WowLinkDB.vendors["Gryan's Supplier @ " + g.GetZoneText()]
+    assert v and v.map == 1436 and v.x == 56.1 and len(v["items"]) == 2, v
+    assert v["items"][1].id == 6087 and v["items"][1].price == 4936 and v["items"][1].limited is None
+    assert v["items"][2].stack == 5 and v["items"][2].limited == 3 and v["items"][2].unusable
+    # a sync re-reads Auctionator for recorded vendor stock (a fresh scan reprices flips)
+    v["items"][1].ah = 1
+    lua.execute("""
+      local byID = Auctionator.API.v1.GetAuctionPriceByItemID
+      Auctionator.API.v1.GetAuctionPriceByItemID = function(c, id) if id == 6087 then return 15000 end return byID(c, id) end
+      WowLink:Snapshot()
+      Auctionator.API.v1.GetAuctionPriceByItemID = byID
+    """)
+    assert v["items"][1].ah == 15000 and g.WowLinkDB.prices[6087].p == 15000, "RefreshPrices on sync"
+    # per-city AH books: what changes while an AH window is open is filed under that city
+    lua.execute("""
+      local byID, sub = Auctionator.API.v1.GetAuctionPriceByItemID, GetSubZoneText
+      local now = 0
+      Auctionator.API.v1.GetAuctionPriceByItemID = function(c, id) if id == 6087 and now > 0 then return now end return byID(c, id) end
+      local npcFaction = "Horde"
+      UnitExists = function(u) return u == "npc" or u == "player" end
+      UnitFactionGroup = function(u) if u == "player" then return "Horde" end return npcFaction end
+      FIRE("AUCTION_HOUSE_SHOW"); now = 15000; FIRE("COMMODITY_SEARCH_RESULTS_UPDATED", 2589); FIRE("AUCTION_HOUSE_CLOSED")
+      -- a full scan files everything priced today, changed or not
+      local zt = GetZoneText
+      GetZoneText = function() return "Orgrimmar" end
+      FIRE("AUCTION_HOUSE_SHOW"); FIRE("REPLICATE_ITEM_LIST_UPDATE"); FIRE("AUCTION_HOUSE_CLOSED")
+      GetZoneText = zt
+      -- a goblin auctioneer (no faction) somewhere off the known neutral towns
+      npcFaction = nil
+      GetSubZoneText = function() return "Goblin Market" end
+      FIRE("AUCTION_HOUSE_SHOW"); now = 30000; FIRE("AUCTION_HOUSE_CLOSED")
+      FIRE("AUCTION_HOUSE_CLOSED")  -- a second close is harmless
+      GetSubZoneText, Auctionator.API.v1.GetAuctionPriceByItemID = sub, byID
+      UnitExists, UnitFactionGroup = nil, nil
+    """)
+    zone = g.GetZoneText()
+    ahp, ahc = g.WowLinkDB.ahPrices, g.WowLinkDB.ahCities
+    assert ahp[zone][6087].p == 15000 and ahp["Goblin Market"][6087].p == 30000, "per-city AH books"
+    lua.execute('Auctionator.API.v1.GetAuctionPriceByItemID_saved = Auctionator.API.v1.GetAuctionPriceByItemID; '
+                'Auctionator.API.v1.GetAuctionPriceByItemID = function(c, id) if id == 6087 then return 30000 end end')
+    assert lua.eval("(WowLink.AHPrice(nil, 6087))") == 15000, "faction AH price beats Auctionator's neutral one"
+    lua.execute('Auctionator.API.v1.GetAuctionPriceByItemID = Auctionator.API.v1.GetAuctionPriceByItemID_saved')
+    assert ahc["Goblin Market"].neutral and not ahc[zone].neutral, "goblin auctioneer = neutral AH"
+    assert ahp[zone][2589].p == 35, "a searched item is filed even if its price didn't change"
+    assert ahp["Orgrimmar"][2589].p == 35 and ahp["Orgrimmar"][6087] is None, "full scan files what was priced today"
+    assert ahp["Goblin Market"][2589] is None, "unchanged prices aren't filed under the city"
+    # gathering nodes: recorded when a Mining / Herb Gathering cast succeeds (modern and classic event args)
+    lua.execute('C_Spell = { GetSpellName = function(id) return ({ [2575] = "Mining", [133] = "Fireball" })[id] end }')
+    g.FIRE("UNIT_SPELLCAST_SENT", "player", "Iron Deposit", "guid-1", 2575)
+    g.FIRE("UNIT_SPELLCAST_SUCCEEDED", "player", "guid-1", 2575)
+    g.FIRE("UNIT_SPELLCAST_SENT", "player", "Iron Deposit", "guid-2", 2575)
+    g.FIRE("UNIT_SPELLCAST_SUCCEEDED", "player", "guid-2", 2575)  # same spot: merges
+    g.FIRE("UNIT_SPELLCAST_SENT", "player", "Bandit", "guid-3", 133)  # not gathering
+    g.FIRE("UNIT_SPELLCAST_SUCCEEDED", "player", "guid-3", 133)
+    g.FIRE("UNIT_SPELLCAST_SENT", "player", "Herb Gathering", "", "Peacebloom")  # classic args
+    g.FIRE("UNIT_SPELLCAST_SUCCEEDED", "player", "Herb Gathering", "")
+    nd = g.WowLinkDB.nodes
+    iron = nd["1436:Iron Deposit"]
+    assert iron and iron.kind == "mining" and len(iron.spots) == 1 and iron.spots[1].n == 2 and iron.spots[1].x == 56.1, iron
+    assert nd["1436:Peacebloom"].kind == "herb" and "1436:Bandit" not in list(nd.keys())
+
+    notes = g.WowLink.char.notes
+    n0 = len(notes)
+    g.RELOADED = False
+    lua.execute("UnitOnTaxi = function() return true end")
     g.SlashCmdList.WOWLINK("sync")
-    assert g.RELOADED
+    assert not g.RELOADED, "sync must not reload during a flight"
+    lua.execute("UnitOnTaxi = nil")
+    g.SlashCmdList.WOWLINK("sync off to Redridge")
+    assert g.RELOADED and notes[len(notes)].text == "off to Redridge"
     g.FIRE("PLAYER_LOGOUT")
 
     (sv_dir / "WowLink.lua").write_text(g.SERIALIZE("WowLinkDB", g.WowLinkDB), encoding="utf-8")
@@ -408,9 +567,13 @@ def main():
 
     out = run_wl(["status"])
     assert "level 16" in out and "Redridge - hit 16" in out and "NEW" in out and "[>] current" in out
+    assert "Weapon skills: Axes 74/80" in out, out
     out = run_wl(["loot"])
     assert "Chausses of Westfall" in out and "Agility 5" in out and "vs Legs" in out
-    assert "Bind on Equip, tradeable, vendor 12s 34c, AH ~1g 50s 0c seen 2d ago" in out, out
+    assert ("; 22 Block; Chance on hit: Wounds the target for 60 damage over 30 sec.; "
+            "Use: Reduces your fall speed for 10 sec. (30 Min Cooldown)") in out, out
+    assert "Sell Price" not in out and "74 Armor;" not in out, "only effect and block lines are kept"
+    assert "Bind on Equip, tradeable, vendor 12s 34c, AH ~1g 50s 0c seen today" in out, out
     out = run_wl(["guild"])
     assert "# Pink Devilsaurs: 2 members, 1 online" in out, out
     assert "- Sakkra: 28 Paladin, Member, online in Tirisfal Glades  [BS/Mining]" in out, out
@@ -420,10 +583,42 @@ def main():
     assert "Pink Devilsaurs" not in g.WowLinkTextWindow.edit.text, "roster stays out of the [copy] report"
     out = run_wl(["status", "--full"])
     assert "## Bank (1 kinds" in out
+    assert "## Mailbox (2 letters" in out and "Chausses of Westfall x1 (#6087" in out and "money 50s" in out, out
     assert "Talents, Arms 3: Deep Wounds 3/3" in out and "Talents, Fury 0" in out, out[:1500]
     assert "## Flight paths on Eastern Kingdoms" in out and "Stonard, Swamp of Sorrows" in out
     assert "## Blacksmithing recipes (2 known, skill 157/225" in out, out[-800:]
     assert "- [yellow] Green Iron Helm, can make 1: 12x Iron Bar (17), 1x Citrine (1)" in out and "Gray (no skill-ups): 1" in out
+    out = run_wl(["trainers", "harruk"])
+    assert "Arms:" in out and "Overpower (Rank 2): available, 20s 0c, level 28" in out and "Cleave (Rank 1): unavailable" in out, out
+    out = run_wl(["trainers", "cleave"])
+    assert "Cleave (Rank 1): unavailable, 36s 0c, level 40  -- Harruk" in out, out
+    out = run_wl(["vendors"])
+    assert "Gryan's Supplier" in out and "2 items" in out and "@ 56.1, 47.2" in out, out
+    out = run_wl(["nodes"])
+    assert "Iron Deposit (mining): 1 spot(s), gathered 2x" in out and "56.1, 47.2" in out, out
+    out = run_wl(["nodes", "--herb"])
+    assert "Peacebloom" in out and "Iron Deposit" not in out, out
+    out = run_wl(["vendors", "--item", "oil"])
+    assert "Flask of Oil: 1s 20c for 5, limited: 3 left, red (can't use/learn yet)" in out, out
+    out = run_wl(["vendors", "gryan"])
+    assert "Chausses of Westfall #6087: 49s 36c, AH ~1g 50s 0c seen today [" in out and "LEGS" in out, out
+    out = run_wl(["flips"])
+    assert "Chausses" not in out, "unlimited vendor stock is not a flip by default"
+    out = run_wl(["flips", "--all"])
+    assert "Chausses of Westfall #6087, buy 49s 36c, AH ~1g 50s 0c" in out and "+93s 14c each" in out, out
+    out = run_wl(["flips", "--crafts"])
+    assert "+4g 26s 0c: Green Iron Helm (Blacksmithing, yellow), sells ~5g 0c" in out, out
+    assert "12x Iron Bar AH, 1x Citrine AH" in out and "Buy from a vendor" not in out, out
+    assert "+9g 1s 0c: Copper Bracers x2" in out, "made count multiplies the sale"
+    out = run_wl(["flips", "--all", "--min", "1g"])
+    assert "Chausses" not in out, out
+    out = run_wl(["ah"])
+    assert "Goblin Market (neutral): 1 prices" in out and "Orgrimmar (Horde)" in out, out
+    out = run_wl(["ah", "chausses"])
+    assert "Goblin Market (neutral): 3g 0c" in out and "(faction): 1g 50s 0c" in out, out
+    out = run_wl(["flips", "--arb"])
+    assert "+97s 35c each: Chausses of Westfall #6087: buy " in out and "list in Goblin Market at 2g 91s 0c" in out, out
+    assert "Buy from a vendor" not in out, out
     run_wl(["done", "12", "65", "999"])
     prompt = run_wl(["prompt"])
     assert prompt.strip() in (ROOT / "PROMPT.md").read_text(encoding="utf-8"), "PROMPT.md is out of date: python tools/wl.py prompt"
@@ -493,6 +688,51 @@ def main():
     lua2.execute("_xpmax, _invlink = UnitXPMax, GetInventoryItemLink; UnitXPMax = function() return 0 end; GetInventoryItemLink = function() return nil end; time = function() return 1999999999 end")
     g2.WowLink.Snapshot(g2.WowLink)
     assert g2.WowLinkDB.chars["Testchar-Realm"].snapshot.t == good_t, "blank logout kept the last good snapshot"
+    # goal slots: a craft goal beside the quest goal, each with its own progress; mode switch and auto mode
+    wl2, c2 = g2.WowLink, g2.WowLinkDB.chars["Testchar-Realm"]
+    ok, msg = wl2.ImportReply(wl2, json.dumps({"slot": "craft", "title": "Blacksmithing to 200", "steps": [
+        {"text": "Smelt Steel"}, {"text": "Reach 200", "check": {"skill": "Blacksmithing", "rank": 200}}]}))
+    assert ok and wl2.slot == "craft" and wl2.goal.title == "Blacksmithing to 200", msg
+    assert c2.goalStates.quest.done[1] and not c2.goalState.done[1], "each slot keeps its own progress"
+    assert wl2.watchingCombat and g2.EVENTS.PLAYER_REGEN_DISABLED, "combat watched while not in quest mode"
+    g2.FIRE("PLAYER_REGEN_DISABLED")
+    assert wl2.slot == "quest" and c2.goalState.done[1], "combat flips to the quest goal"
+    assert not wl2.watchingCombat and not g2.EVENTS.PLAYER_REGEN_DISABLED, "no combat watch in quest mode"
+    lua2.execute("IsResting = function() return true end")
+    g2.FIRE("PLAYER_UPDATE_RESTING")
+    assert wl2.slot == "craft", "resting flips to the craft goal"
+    g2.SlashCmdList.WOWLINK("mode")
+    assert wl2.slot == "quest"
+    g2.SlashCmdList.WOWLINK("automode")
+    g2.SlashCmdList.WOWLINK("mode craft")
+    assert wl2.slot == "craft" and not wl2.watchingCombat, "auto mode off: no combat watch"
+    g2.SlashCmdList.WOWLINK("automode")
+    assert wl2.watchingCombat
+    g2.SlashCmdList.WOWLINK("mode nope")
+    assert wl2.slot == "craft"
+    # opening a crafting profession shows the craft goal; First Aid and Cooking don't
+    g2.SlashCmdList.WOWLINK("mode quest")
+    lua2.execute('GetTradeSkillLine = function() return "First Aid", 223, 225 end')
+    g2.FIRE("TRADE_SKILL_SHOW")
+    assert wl2.slot == "quest", "First Aid window keeps the quest goal"
+    lua2.execute('GetTradeSkillLine = function() return "Blacksmithing", 185, 225 end')
+    g2.FIRE("TRADE_SKILL_SHOW")
+    assert wl2.slot == "craft", "crafting window shows the craft goal"
+    (sv_dir / "WowLink.lua").write_text(g2.SERIALIZE("WowLinkDB", g2.WowLinkDB), encoding="utf-8")
+    out = run_wl(["status"])
+    assert "## Current goal [craft] #" in out and "Blacksmithing to 200" in out, out
+    assert "## Other goal [quest] #" in out and "Redridge - hit 16" in out, out
+    r = subprocess.run([sys.executable, str(proj / "tools" / "wl.py"), "goal", "Testchar-Realm", "-", "--slot", "craft"],
+                       input=json.dumps({"title": "Mithril to 225", "steps": [{"text": "Buy Mithril"}]}),
+                       capture_output=True, text=True, env=env)
+    assert r.returncode == 0 and "[craft]" in r.stdout, r.stdout + r.stderr
+    assert (proj / "goals" / "Testchar-Realm.craft.json").exists() and (proj / "goals" / "Testchar-Realm.json").exists()
+    inbox = (proj / "WowLink" / "Inbox.lua").read_text(encoding="utf-8")
+    assert 'slots = {' in inbox and "Mithril to 225" in inbox, inbox[:600]
+    out = run_wl(["show", "Testchar-Realm", "--slot", "craft"])
+    assert "Mithril to 225" in out
+    out = run_wl(["chars"])
+    assert "[craft]" in out and "[quest]" in out, out
     print("\nALL OK")
 
 

@@ -40,7 +40,75 @@ local function ItemInfo(link)
 	return GetItemInfo(link)
 end
 
--- Item level, slot and stats, so your AI can judge upgrades.
+-- Green "Equip:", "Use:" and "Chance on hit:" tooltip lines (procs, bleeds, on-use effects),
+-- which GetItemStats leaves out. Reads tooltip data only; never uses the item.
+local EFFECT_PREFIXES
+local scanTip
+local function TooltipLines(link)
+	if C_TooltipInfo and C_TooltipInfo.GetHyperlink then
+		local ok, data = pcall(C_TooltipInfo.GetHyperlink, link)
+		if ok and type(data) == "table" and type(data.lines) == "table" then
+			local out = {}
+			for _, l in ipairs(data.lines) do
+				if type(l) == "table" and type(l.leftText) == "string" then out[#out + 1] = l.leftText end
+			end
+			return out
+		end
+	end
+	if CreateFrame and WorldFrame then
+		if scanTip == nil then
+			local ok, tip = pcall(CreateFrame, "GameTooltip", "WowLinkScanTip", nil, "GameTooltipTemplate")
+			scanTip = (ok and tip and tip.SetHyperlink and tip.NumLines) and tip or false
+		end
+		if not scanTip then return nil end
+		local ok = pcall(function()
+			scanTip:SetOwner(WorldFrame, "ANCHOR_NONE")
+			scanTip:ClearLines()
+			scanTip:SetHyperlink(link)
+		end)
+		if not ok then return nil end
+		local out = {}
+		for i = 1, scanTip:NumLines() or 0 do
+			local fs = _G["WowLinkScanTipTextLeft" .. i]
+			local t = fs and fs.GetText and fs:GetText()
+			if type(t) == "string" then out[#out + 1] = t end
+		end
+		scanTip:Hide()
+		return out
+	end
+	return nil
+end
+
+local function ItemEffects(link)
+	if not EFFECT_PREFIXES then
+		EFFECT_PREFIXES = {}
+		for _, p in ipairs({ ITEM_SPELL_TRIGGER_ONEQUIP or "Equip:", ITEM_SPELL_TRIGGER_ONUSE or "Use:",
+			ITEM_SPELL_TRIGGER_ONPROC or "Chance on hit:" }) do
+			if type(p) == "string" and p ~= "" then EFFECT_PREFIXES[#EFFECT_PREFIXES + 1] = p end
+		end
+	end
+	local lines = TooltipLines(link)
+	if not lines then return nil end
+	-- shield block value ("22 Block") is a white line that GetItemStats leaves out
+	local blockPat = "^" .. (type(SHIELD_BLOCK_TEMPLATE) == "string" and SHIELD_BLOCK_TEMPLATE or "%d Block")
+		:gsub("[%(%)%.%+%-%*%?%[%]%^%$]", "%%%0"):gsub("%%[ds]", "%%d+") .. "$"
+	local fx = {}
+	for _, raw in ipairs(lines) do
+		local t = raw:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", ""):gsub("|4[^:;]*:([^;]*);", "%1")
+			:gsub("%s+", " "):gsub("^ ", ""):gsub(" $", "")
+		if t:find(blockPat) or t:find("^%d+ Block$") then fx[#fx + 1] = t end
+		for _, p in ipairs(EFFECT_PREFIXES) do
+			if t:sub(1, #p) == p then
+				fx[#fx + 1] = t:sub(1, 200)
+				break
+			end
+		end
+		if #fx >= 4 then break end
+	end
+	return #fx > 0 and fx or nil
+end
+
+-- Item level, slot, stats and effects, so your AI can judge upgrades.
 local function ItemDetail(link)
 	local name, _, quality, ilvl, reqLevel, itype, sub, _, equipLoc, _, sellPrice, _, _, bindType = ItemInfo(link)
 	local d = { id = tonumber(link:match("item:(%d+)")), name = name or LinkName(link), q = quality,
@@ -61,6 +129,7 @@ local function ItemDetail(link)
 				end
 			end
 		end
+		d.fx = ItemEffects(link)
 	end
 	return d
 end
@@ -115,6 +184,55 @@ end
 
 local function ReadSkills()
 	local out = {}
+	local SI = C_SkillInfo
+	if SI and SI.GetNumSkillLines and SI.GetSkillLineInfo then
+		-- Forever: a namespaced copy of the classic skill list (weapon skills, Defense, professions)
+		local header
+		local n = SI.GetNumSkillLines()
+		-- what this client returns, until the shape is known (shown by wl.py status --full)
+		local raw = { "n=" .. tostring(n) }
+		for i = 1, math.min(tonumber(n) or 0, 3) do
+			local r = { pcall(SI.GetSkillLineInfo, i) }
+			local parts = {}
+			for j = 1, math.min(#r, 12) do
+				local v = r[j]
+				if type(v) == "table" then
+					local kv = {}
+					for k, x in pairs(v) do kv[#kv + 1] = tostring(k) .. "=" .. tostring(x) end
+					table.sort(kv)
+					v = "{" .. table.concat(kv, ";") .. "}"
+				end
+				parts[#parts + 1] = tostring(v)
+			end
+			raw[#raw + 1] = i .. ":" .. table.concat(parts, ",")
+		end
+		WL.skillInfoRaw = table.concat(raw, " | "):sub(1, 1500)
+		for i = 1, tonumber(n) or 0 do
+			local r = { SI.GetSkillLineInfo(i) }
+			local name, isHeader, rank, maxRank
+			if type(r[1]) == "table" then
+				local t = r[1]
+				name = t.skillName or t.name
+				isHeader = t.isHeader or t.header
+				rank = t.skillRank or t.rank or t.currentRank
+				maxRank = t.skillMaxRank or t.maxRank or t.max
+				if i == 1 then
+					local keys = {}
+					for k in pairs(t) do keys[#keys + 1] = tostring(k) end
+					table.sort(keys)
+					WL.skillInfoKeys = table.concat(keys, ",")
+				end
+			else
+				name, isHeader, rank, maxRank = r[1], r[2], r[4], r[7]
+			end
+			if isHeader then
+				header = name
+			elseif name then
+				out[#out + 1] = { name = name, rank = rank, max = maxRank, cat = header }
+			end
+		end
+		if #out > 0 then return out end
+	end
 	if GetNumSkillLines and GetSkillLineInfo then
 		local header
 		for i = 1, GetNumSkillLines() do
@@ -172,8 +290,8 @@ local function BagIDs(which)
 end
 
 -- Auction House prices from Auctionator (optional addon), via its public API.
--- Returns copper and the age of that price in days, or nil.
-local function AHPrice(link, id)
+-- Returns copper and the age of that price in days, or nil. Raw: whatever AH was scanned last.
+local function RawAHPrice(link, id)
 	local api = Auctionator and Auctionator.API and Auctionator.API.v1
 	if not api then return nil end
 	local price
@@ -194,6 +312,34 @@ local function AHPrice(link, id)
 	if age == nil and id and api.GetAuctionAgeByItemID then
 		local ok, v = pcall(api.GetAuctionAgeByItemID, "WowLink", id)
 		if ok and type(v) == "number" then age = v end
+	end
+	-- Account-wide price book, for crafting and flip margins on items no character holds.
+	id = id or (link and tonumber(link:match("item:(%d+)")))
+	if id and WowLinkDB then
+		WowLinkDB.prices = WowLinkDB.prices or {}
+		WowLinkDB.prices[id] = { p = price, a = age, t = time() }
+	end
+	return price, age
+end
+
+-- The player's own faction AH where one has been seen (per-city books, see WL:AHClosed),
+-- else Auctionator's last price, which a neutral AH visit may have set.
+local function FactionAHPrice(id)
+	local best, bt
+	for city, book in pairs(WowLinkDB and WowLinkDB.ahPrices or {}) do
+		local info = WowLinkDB.ahCities and WowLinkDB.ahCities[city]
+		local e = book[id]
+		if e and e.p and not (info and info.neutral) and (not bt or (e.t or 0) > bt) then best, bt = e.p, e.t or 0 end
+	end
+	if best then return best, math.floor((time() - bt) / 86400) end
+end
+
+local function AHPrice(link, id)
+	local price, age = RawAHPrice(link, id)
+	id = id or (link and tonumber(link:match("item:(%d+)")))
+	if id then
+		local fp, fa = FactionAHPrice(id)
+		if fp then return fp, fa end
 	end
 	return price, age
 end
@@ -380,6 +526,39 @@ function WL:SaveBank()
 	if ok and items then self.char.bank = { t = time(), items = items } end
 end
 
+-- Mailbox: like the bank, only readable while it's open; keep the last copy we saw.
+-- Read only (headers and attachments); nothing is taken or sent.
+function WL:SaveMail()
+	if not (self.char and GetInboxNumItems and GetInboxHeaderInfo) then return end
+	local okN, num = pcall(GetInboxNumItems)
+	if not okN or not num then return end
+	local letters = {}
+	local maxAtt = ATTACHMENTS_MAX_RECEIVE or 16
+	for i = 1, num do
+		local _, _, sender, subject, money, cod, daysLeft, hasItem, _, wasReturned = GetInboxHeaderInfo(i)
+		local m = { from = sender, subject = subject, days = daysLeft and math.floor(daysLeft * 10 + 0.5) / 10 }
+		if money and money > 0 then m.money = money end
+		if cod and cod > 0 then m.cod = cod end
+		if wasReturned then m.returned = true end
+		if hasItem and GetInboxItemLink then
+			m.items = {}
+			for j = 1, maxAtt do
+				local link = GetInboxItemLink(i, j)
+				if link then
+					local d = ItemDetail(link) or { id = tonumber(link:match("item:(%d+)")) }
+					local count = GetInboxItem and select(4, GetInboxItem(i, j)) -- name, itemID, texture, count
+					d.n = tonumber(count) or 1
+					if d.bound ~= true then d.ah, d.ahAge = AHPrice(link, d.id) end
+					if not d.slot then d.stats, d.req, d.sub = nil, nil, nil end
+					m.items[#m.items + 1] = d
+				end
+			end
+		end
+		letters[#letters + 1] = m
+	end
+	self.char.mail = { t = time(), letters = letters }
+end
+
 -- Recipes in the open profession window, with reagents, so the AI can plan skill-ups.
 -- Classic clients use the GetTradeSkill* API; modern clients use C_TradeSkillUI.
 local DIFF = { optimal = "orange", medium = "yellow", easy = "green", trivial = "gray" }
@@ -399,6 +578,10 @@ local function ReadRecipesClassic()
 		if name and kind ~= "header" and kind ~= "subheader" then
 			local r = { name = name, diff = DIFF[kind] or kind, n = avail or 0, reagents = {} }
 			if GetTradeSkillItemLink then r.id = ItemIDFromLink(GetTradeSkillItemLink(i)) end
+			if GetTradeSkillNumMade then
+				local okM, made = pcall(GetTradeSkillNumMade, i)
+				if okM and type(made) == "number" and made > 1 then r.made = made end
+			end
 			for j = 1, (GetTradeSkillNumReagents and GetTradeSkillNumReagents(i)) or 0 do
 				local rn, _, count, have = GetTradeSkillReagentInfo(i, j)
 				local rid = GetTradeSkillReagentItemLink and ItemIDFromLink(GetTradeSkillReagentItemLink(i, j))
@@ -428,6 +611,7 @@ local function ReadRecipesModern()
 			local sch = T.GetRecipeSchematic and T.GetRecipeSchematic(rid, false)
 			if sch then
 				r.id = sch.outputItemID
+				if type(sch.quantityMin) == "number" and sch.quantityMin > 1 then r.made = sch.quantityMin end
 				for _, slot in ipairs(sch.reagentSlotSchematics or {}) do
 					local rg = slot.reagents and slot.reagents[1]
 					if rg and rg.itemID then
@@ -449,6 +633,14 @@ function WL:SaveRecipes()
 	local ok, prof, rank, max, list = pcall(ReadRecipesClassic)
 	if not (ok and prof) then ok, prof, rank, max, list = pcall(ReadRecipesModern) end
 	if not (ok and prof and list and #list > 0) then return end
+	-- Look up AH prices for products and reagents (fills WowLinkDB.prices) for craft margins.
+	local seen = {}
+	for _, r in ipairs(list) do
+		if r.id and not seen[r.id] then seen[r.id] = true; pcall(AHPrice, nil, r.id) end
+		for _, rg in ipairs(r.reagents or {}) do
+			if rg.id and not seen[rg.id] then seen[rg.id] = true; pcall(AHPrice, nil, rg.id) end
+		end
+	end
 	self.char.recipes = self.char.recipes or {}
 	local old = self.char.recipes[prof]
 	self.char.recipes[prof] = { t = time(), rank = rank, max = max, list = list }
@@ -643,6 +835,303 @@ local function PlayerMap()
 	return mapID, x, y
 end
 
+-- Vendor stock and prices, recorded when the player opens a merchant window. Account-wide
+-- (a vendor sells the same to every character), keyed by NPC name and zone. Read only.
+local function MerchantItem(i)
+	if C_MerchantFrame and C_MerchantFrame.GetItemInfo then
+		local ok, info = pcall(C_MerchantFrame.GetItemInfo, i)
+		if ok and type(info) == "table" then
+			return info.name, info.price, info.stackCount, info.numAvailable, info.isUsable, info.hasExtendedCost
+		end
+	end
+	if GetMerchantItemInfo then
+		local name, _, price, quantity, numAvailable, _, isUsable, extendedCost = GetMerchantItemInfo(i)
+		return name, price, quantity, numAvailable, isUsable, extendedCost
+	end
+end
+
+function WL:SaveMerchant()
+	if not (GetMerchantNumItems and UnitName) then return end
+	local npc = UnitName("npc")
+	if not npc then return end
+	local okN, num = pcall(GetMerchantNumItems)
+	if not okN or not num or num == 0 then return end
+	local items = {}
+	for i = 1, num do
+		local name, price, stack, avail, usable, ext = MerchantItem(i)
+		local link = GetMerchantItemLink and GetMerchantItemLink(i)
+		if name or link then
+			local d = link and ItemDetail(link) or { name = name }
+			d.name = d.name or name
+			d.price = price          -- copper for one purchase
+			if stack and stack > 1 then d.stack = stack end
+			if avail and avail >= 0 then d.limited = avail end -- limited stock left
+			if usable == false then d.unusable = true end   -- shown in red for this character
+			if ext then d.altCost = true end                -- also costs tokens/items
+			if link then d.ah, d.ahAge = AHPrice(link, d.id) end -- for vendor-to-AH flips
+			items[#items + 1] = d
+		end
+	end
+	local mapID, x, y = PlayerMap()
+	local zone = (GetZoneText and GetZoneText()) or "?"
+	WowLinkDB.vendors = WowLinkDB.vendors or {}
+	WowLinkDB.vendors[npc .. " @ " .. zone] = {
+		npc = npc, zone = zone, subzone = GetSubZoneText and GetSubZoneText() or nil,
+		map = mapID, x = x and math.floor(x * 1000 + 0.5) / 10, y = y and math.floor(y * 1000 + 0.5) / 10,
+		t = time(), by = self.key, items = items }
+end
+
+-- On each sync, re-read Auctionator for everything already recorded (vendor stock, every
+-- character's recipes and reagents), so a fresh AH scan reprices flips and crafts without
+-- revisiting vendors or reopening profession windows. A missing price keeps the old one.
+function WL:RefreshPrices()
+	if not (Auctionator and Auctionator.API and Auctionator.API.v1) or not WowLinkDB then return end
+	local done = {}
+	local function price(id)
+		if not id or done[id] ~= nil then return done[id] end
+		local p, a = AHPrice(nil, id)
+		done[id] = p and { p, a } or false
+		return done[id]
+	end
+	for _, v in pairs(WowLinkDB.vendors or {}) do
+		for _, x in ipairs(v.items or {}) do
+			if x.id and x.bind ~= "BoP" then
+				local r = price(x.id)
+				if r then x.ah, x.ahAge = r[1], r[2] end
+			end
+		end
+	end
+	for _, c in pairs(WowLinkDB.chars or {}) do
+		for _, prof in pairs(type(c.recipes) == "table" and c.recipes or {}) do
+			for _, r in ipairs(prof.list or {}) do
+				price(r.id)
+				for _, rg in ipairs(r.reagents or {}) do price(rg.id) end
+			end
+		end
+	end
+end
+
+-- Per-city AH books. Auctionator keeps one price per item, so a visit to a neutral AH
+-- overwrites the faction AH's price. WowLink reads Auctionator for every known item when the
+-- AH opens and again when it closes; whatever changed (or became seen today) in between was
+-- seen at this AH, and goes into WowLinkDB.ahPrices[city]. Items WowLink has never priced
+-- (no vendor, recipe or bag record) aren't tracked.
+local NEUTRAL_AH = { ["Booty Bay"] = true, ["Gadgetzan"] = true, ["Everlook"] = true }
+
+-- Neutral if the auctioneer isn't of the player's faction (goblins report none), which also
+-- catches neutral auctioneers outside the known towns; else by town name.
+function WL:AHCity()
+	local sub = GetSubZoneText and GetSubZoneText() or ""
+	local zone = GetZoneText and GetZoneText() or ""
+	local neutral = NEUTRAL_AH[sub] or NEUTRAL_AH[zone] or false
+	if not neutral and UnitExists and UnitFactionGroup then
+		local okE, exists = pcall(UnitExists, "npc")
+		if okE and exists then
+			local okN, npcF = pcall(UnitFactionGroup, "npc")
+			local okP, myF = pcall(UnitFactionGroup, "player")
+			if okN and okP and myF and npcF ~= myF then neutral = true end
+		end
+	end
+	if neutral then
+		if NEUTRAL_AH[zone] then return zone, true end
+		return (sub ~= "" and sub or zone ~= "" and zone or "?"), true
+	end
+	return zone ~= "" and zone or (sub ~= "" and sub or "?"), false
+end
+
+local function ReadAHBook(extra)
+	if not (Auctionator and Auctionator.API and Auctionator.API.v1) or not WowLinkDB then return nil end
+	local ids = {}
+	for id in pairs(extra or {}) do ids[id] = true end
+	for id in pairs(WowLinkDB.prices or {}) do ids[tonumber(id) or id] = true end
+	for _, v in pairs(WowLinkDB.vendors or {}) do
+		for _, x in ipairs(v.items or {}) do if x.id then ids[x.id] = true end end
+	end
+	for _, c in pairs(WowLinkDB.chars or {}) do
+		for _, prof in pairs(type(c.recipes) == "table" and c.recipes or {}) do
+			for _, r in ipairs(prof.list or {}) do
+				if r.id then ids[r.id] = true end
+				for _, rg in ipairs(r.reagents or {}) do if rg.id then ids[rg.id] = true end end
+			end
+		end
+	end
+	local book = {}
+	for id in pairs(ids) do
+		if type(id) == "number" then
+			local p, a = RawAHPrice(nil, id)
+			if p then book[id] = { p, a } end
+		end
+	end
+	return book
+end
+
+function WL:AHOpened()
+	local city, neutral = self:AHCity()
+	self.ahSession = { city = city, neutral = neutral, before = ReadAHBook() or {}, seen = {} }
+end
+
+-- Items shown in AH results while the window is open were seen at this AH even when their
+-- price didn't change; a full (replicate) scan sees everything listed.
+function WL:AHResults(event, a1)
+	local s = self.ahSession
+	if not s then return end
+	local function add(id) if type(id) == "number" then s.seen[id] = true end end
+	local function addResults(list)
+		for _, r in ipairs(type(list) == "table" and list or {}) do add(r.itemKey and r.itemKey.itemID) end
+	end
+	if event == "REPLICATE_ITEM_LIST_UPDATE" then
+		s.full = true
+	elseif event == "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED" then
+		if C_AuctionHouse and C_AuctionHouse.GetBrowseResults then addResults(C_AuctionHouse.GetBrowseResults()) end
+	elseif event == "AUCTION_HOUSE_BROWSE_RESULTS_ADDED" then
+		addResults(a1)
+	elseif event == "COMMODITY_SEARCH_RESULTS_UPDATED" then
+		add(a1)
+	elseif event == "ITEM_SEARCH_RESULTS_UPDATED" then
+		add(type(a1) == "table" and a1.itemID)
+	elseif event == "AUCTION_ITEM_LIST_UPDATE" and GetNumAuctionItems and GetAuctionItemLink then
+		local n = GetNumAuctionItems("list") or 0
+		if n > 1000 then s.full = true; return end -- a classic getAll scan
+		for i = 1, n do
+			local link = GetAuctionItemLink("list", i)
+			add(link and tonumber(link:match("item:(%d+)")))
+		end
+	end
+end
+
+function WL:AHClosed()
+	local s = self.ahSession
+	self.ahSession = nil
+	if not s then return end
+	local after = ReadAHBook(s.seen)
+	if not after then return end
+	WowLinkDB.ahPrices = WowLinkDB.ahPrices or {}
+	local book = WowLinkDB.ahPrices[s.city] or {}
+	WowLinkDB.ahPrices[s.city] = book
+	local now, n = time(), 0
+	for id, x in pairs(after) do
+		local b = s.before[id]
+		if not b or b[1] ~= x[1] or (x[2] == 0 and (b[2] or 1) > 0) or s.seen[id] or (s.full and x[2] == 0) then
+			book[id] = { p = x[1], t = now }
+			n = n + 1
+		end
+	end
+	WowLinkDB.ahCities = WowLinkDB.ahCities or {}
+	local info = WowLinkDB.ahCities[s.city] or {}
+	info.neutral, info.faction, info.t = s.neutral, UnitFactionGroup and UnitFactionGroup("player") or nil, now
+	info.last = n
+	WowLinkDB.ahCities[s.city] = info
+end
+
+-- Gathering nodes: where the player mines ore or picks herbs, recorded when the gather cast
+-- succeeds (the player is standing at the node). Account-wide, keyed by map and node name;
+-- nearby spots merge. Minimap tracking blips (Find Minerals) can't be read by addons.
+local GATHER_NAMES = { ["Mining"] = "mining", ["Herb Gathering"] = "herb" }
+local GATHER_IDS = { [2575] = "mining", [2576] = "mining", [3564] = "mining", [10248] = "mining",
+	[2366] = "herb", [2368] = "herb", [3570] = "herb", [11993] = "herb" }
+local function SpellName(id)
+	if C_Spell and C_Spell.GetSpellName then
+		local ok, n = pcall(C_Spell.GetSpellName, id)
+		if ok and n then return n end
+	end
+	if GetSpellInfo then
+		local ok, n = pcall(GetSpellInfo, id)
+		if ok then return n end
+	end
+end
+
+function WL:GatherSent(unit, a2, a3, a4)
+	self.gatherPending = nil
+	if unit ~= "player" then return end
+	local target, spell, id, guid
+	if type(a4) == "number" then -- modern: unit, target, castGUID, spellID
+		target, guid, id = a2, a3, a4
+		spell = SpellName(id)
+	else                         -- classic: unit, spell, rank, target
+		spell, target = a2, a4
+	end
+	local kind = (id and GATHER_IDS[id]) or GATHER_NAMES[spell or ""]
+	if not kind or type(target) ~= "string" or target == "" then return end
+	self.gatherPending = { kind = kind, node = target, guid = guid, t = time() }
+end
+
+function WL:GatherDone(unit, a2)
+	local p = self.gatherPending
+	if unit ~= "player" or not p then return end
+	if p.guid and a2 ~= p.guid then return end -- modern: unit, castGUID, spellID
+	self.gatherPending = nil
+	if time() - p.t > 30 then return end
+	local mapID, x, y = PlayerMap()
+	if not mapID or not x or not y then return end
+	x, y = math.floor(x * 1000 + 0.5) / 10, math.floor(y * 1000 + 0.5) / 10
+	WowLinkDB.nodes = WowLinkDB.nodes or {}
+	local key = mapID .. ":" .. p.node
+	local rec = WowLinkDB.nodes[key]
+	if not rec then
+		rec = { kind = p.kind, node = p.node, map = mapID, zone = GetZoneText and GetZoneText() or nil, spots = {} }
+		WowLinkDB.nodes[key] = rec
+	end
+	for _, s in ipairs(rec.spots) do
+		if math.abs(s.x - x) < 1 and math.abs(s.y - y) < 1 then
+			s.n = (s.n or 1) + 1; s.t = time()
+			return
+		end
+	end
+	rec.spots[#rec.spots + 1] = { x = x, y = y, n = 1, t = time(), by = self.key,
+		sub = GetSubZoneText and GetSubZoneText() ~= "" and GetSubZoneText() or nil }
+end
+
+-- Trainer lists (class and profession trainers), recorded when the trainer window opens.
+-- What's available depends on the character, so each record notes who looked. The list
+-- follows the window's filters (available / unavailable / already known).
+local TRAINER_STATE = { available = "available", unavailable = "unavailable", used = "known" }
+function WL:SaveTrainer()
+	if not (GetNumTrainerServices and GetTrainerServiceInfo and UnitName) then return end
+	local npc = UnitName("npc")
+	if not npc then return end
+	local okN, num = pcall(GetNumTrainerServices)
+	if not okN or not num or num == 0 then return end
+	local list, header = {}, nil
+	for i = 1, num do
+		-- Classic returns name, rank, type; other clients (Forever) return name, type, icon:
+		-- take the type and rank from whichever string returns they turn out to be.
+		local vals = { GetTrainerServiceInfo(i) }
+		local name, rank, kind = vals[1], nil, nil
+		for j = 2, 5 do
+			local v = vals[j]
+			if type(v) == "string" then
+				if TRAINER_STATE[v] or v == "header" then kind = kind or v
+				elseif v ~= "" then rank = rank or v end
+			end
+		end
+		if kind == "header" then
+			header = name
+		elseif name then
+			local e = { name = name, rank = (rank and rank ~= "") and rank or nil, state = TRAINER_STATE[kind] or kind, group = header }
+			if GetTrainerServiceCost then
+				local cost = GetTrainerServiceCost(i)
+				if cost and cost > 0 then e.cost = cost end
+			end
+			if GetTrainerServiceLevelReq then
+				local lvl = GetTrainerServiceLevelReq(i)
+				if lvl and lvl > 0 then e.level = lvl end
+			end
+			if GetTrainerServiceSkillReq then
+				local sk, sr = GetTrainerServiceSkillReq(i)
+				if sk and sk ~= "" then e.skill, e.skillRank = sk, sr end
+			end
+			list[#list + 1] = e
+		end
+	end
+	local mapID, x, y = PlayerMap()
+	local zone = (GetZoneText and GetZoneText()) or "?"
+	WowLinkDB.trainers = WowLinkDB.trainers or {}
+	WowLinkDB.trainers[npc .. " @ " .. zone] = {
+		npc = npc, zone = zone, subzone = GetSubZoneText and GetSubZoneText() or nil,
+		map = mapID, x = x and math.floor(x * 1000 + 0.5) / 10, y = y and math.floor(y * 1000 + 0.5) / 10,
+		t = time(), by = self.key, level = UnitLevel and UnitLevel("player"), list = list }
+end
+
 local function QuestIDsInLog()
 	local set = {}
 	for _, q in ipairs(ReadQuestLog()) do if q.id then set[q.id] = true end end
@@ -683,11 +1172,19 @@ function WL:Snapshot()
 	local function safe(fn) local ok, v = pcall(fn); if ok then return v end; return nil end
 	s.quests = safe(ReadQuestLog)
 	s.skills = safe(ReadSkills)
+	if WL.skillInfoKeys then s.skillInfoKeys = WL.skillInfoKeys end
+	s.skillInfoRaw = WL.skillInfoRaw
+	local hasWeapons = false
+	for _, x in ipairs(s.skills or {}) do
+		if x.cat and x.cat ~= "Professions" and x.cat ~= "Secondary Skills" then hasWeapons = true end
+	end
+	if not hasWeapons then s.skillAPI = safe(WL.ProbeSkillAPI) end
 	s.equipment = safe(ReadEquipment)
 	s.talents = safe(ReadTalents) or safe(ReadTalentsTraits)
 	if not s.talents then s.talentAPI = safe(ProbeTalentAPI) end
 	pcall(self.SaveGuild, self)
 	s.bags = safe(ReadBags)
+	pcall(self.RefreshPrices, self)
 	s.completedQuests = safe(ReadCompleted)
 	-- On some logouts (disconnects, quitting mid-load) the client answers with
 	-- blanks: no gear, 0 XP to level, 0 money. Keep the last good snapshot then.
@@ -728,6 +1225,41 @@ function WL:RecordLoot(msg)
 	if d.slot and (d.q or 0) >= 2 then self:Log("Looted " .. (d.name or "?") .. " (ilvl " .. tostring(d.ilvl) .. ")") end
 end
 
+-- "Your skill in Axes has increased to 184." Clients without GetSkillLineInfo (Forever) list only
+-- professions, so weapon and defense skills come from these messages instead.
+local skillUpPat
+function WL:RecordSkillUp(msg)
+	if type(msg) ~= "string" then return end
+	if not skillUpPat then
+		local tmpl = type(SKILL_RANK_UP) == "string" and SKILL_RANK_UP or "Your skill in %s has increased to %d."
+		skillUpPat = "^" .. tmpl:gsub("[%(%)%.%+%-%*%?%[%]%^%$]", "%%%0"):gsub("%%%d?%$?s", "(.+)"):gsub("%%%d?%$?d", "(%%d+)") .. "$"
+	end
+	local name, rank = msg:match(skillUpPat)
+	rank = tonumber(rank)
+	if not (name and rank) then return end
+	local c = self.char
+	if not c then return end
+	c.skillUps = c.skillUps or {}
+	c.skillUps[name] = { rank = rank, t = time() }
+end
+
+-- When only professions are readable: list skill-related functions, so weapon skill support can be added.
+function WL.ProbeSkillAPI()
+	local out = {}
+	for k, v in pairs(_G) do
+		if type(k) == "string" then
+			if type(v) == "function" and k:find("Skill") and not k:find("^TradeSkill") then
+				out[#out + 1] = k
+			elseif type(v) == "table" and k:match("^C_") and k:find("Skill") and not k:find("TradeSkill") then
+				for fk, fv in pairs(v) do if type(fv) == "function" then out[#out + 1] = k .. "." .. fk end end
+			end
+		end
+	end
+	table.sort(out)
+	while #out > 80 do table.remove(out) end
+	return out
+end
+
 function WL:ApplyLogging()
 	-- Blizzard's own /chatlog and /combatlog: the game streams these to Logs\ itself.
 	if LoggingChat then pcall(LoggingChat, WowLinkDB.chatlog ~= false) end
@@ -759,16 +1291,110 @@ function WL:MyEntry(t)
 	end
 end
 
--- Two sources: Inbox.lua (written by tools/wl.py) and goals pasted in game (/wl paste).
+-- Goals live in named slots ("quest", "craft", ...), one shown at a time; the player switches
+-- with the tracker's mode link, /wl mode, or automatically (combat -> quest, resting -> craft).
+-- Two sources per slot: Inbox.lua (written by tools/wl.py) and goals pasted in game (/wl paste).
 -- Whichever was set most recently wins.
-function WL:Goal()
-	local g = self:MyEntry(_G.WowLink_Inbox)
-	if type(g) ~= "table" or type(g.steps) ~= "table" then g = nil end
-	local imp = self.char and self.char.imported
-	if type(imp) == "table" and type(imp.steps) == "table" and (not g or (imp.updated or 0) >= (g.updated or 0)) then
-		return imp
+WL.DEFAULT_SLOT = "quest"
+local function IsGoal(g) return type(g) == "table" and type(g.steps) == "table" end
+
+function WL:Slots()
+	local out = {}
+	local e = self:MyEntry(_G.WowLink_Inbox)
+	if type(e) == "table" then
+		if type(e.slots) == "table" then
+			for k, g in pairs(e.slots) do if type(k) == "string" and IsGoal(g) then out[k] = g end end
+		elseif IsGoal(e) then
+			out[e.slot or WL.DEFAULT_SLOT] = e
+		end
 	end
-	return g
+	local pasted = self.char and self.char.pasted
+	if type(pasted) == "table" then
+		for k, g in pairs(pasted) do
+			if IsGoal(g) and (not out[k] or (g.updated or 0) >= (out[k].updated or 0)) then out[k] = g end
+		end
+	end
+	return out
+end
+
+local SLOT_ORDER = { quest = 1, craft = 2 }
+function WL:SlotNames(slots)
+	local names = {}
+	for k in pairs(slots or self:Slots()) do names[#names + 1] = k end
+	table.sort(names, function(a, b)
+		local oa, ob = SLOT_ORDER[a] or 99, SLOT_ORDER[b] or 99
+		if oa ~= ob then return oa < ob end
+		return a < b
+	end)
+	return names
+end
+
+-- The slot on show: the player's choice, or the first slot that has a goal.
+function WL:ActiveSlot()
+	local slots = self:Slots()
+	local want = self.char and self.char.slot or WL.DEFAULT_SLOT
+	if slots[want] then return want, slots end
+	return self:SlotNames(slots)[1] or want, slots
+end
+
+function WL:Goal()
+	local slot, slots = self:ActiveSlot()
+	return slots[slot], slot
+end
+
+function WL:SetSlot(name, why)
+	if not self.char or not name then return end
+	local slots = self:Slots()
+	if not slots[name] then
+		if not why then Print("No " .. name .. " goal. Modes with a goal: " .. table.concat(self:SlotNames(slots), ", ")) end
+		return
+	end
+	local cur = self:ActiveSlot()
+	self.char.slot = name
+	if cur == name then return end
+	self.lastWaypoint = nil
+	self:ClearWaypoint()
+	self:SyncGoalState()
+	self:Refresh(true)
+	Print("Mode: |cffffd100" .. name .. "|r" .. (why and (" (" .. why .. ")") or ""))
+end
+
+function WL:CycleSlot()
+	local names = self:SlotNames()
+	if #names < 2 then Print("Only one goal right now. Ask your AI for a second one (e.g. a crafting goal)."); return end
+	local cur = self:ActiveSlot()
+	for i, n in ipairs(names) do
+		if n == cur then self:SetSlot(names[i % #names + 1]); return end
+	end
+	self:SetSlot(names[1])
+end
+
+-- Opening a crafting profession's window shows the craft goal (not First Aid or Cooking).
+local NOT_CRAFTING = { ["First Aid"] = true, ["Cooking"] = true, ["Fishing"] = true }
+function WL:CraftWindowOpened()
+	if WowLinkDB.autoMode == false then return end
+	local prof
+	if GetTradeSkillLine then prof = GetTradeSkillLine() end
+	if (not prof or prof == "" or prof == "UNKNOWN") and C_TradeSkillUI and C_TradeSkillUI.GetBaseProfessionInfo then
+		local ok, p = pcall(C_TradeSkillUI.GetBaseProfessionInfo)
+		prof = ok and p and p.professionName
+	end
+	if prof and prof ~= "" and not NOT_CRAFTING[prof] and self:ActiveSlot() ~= "craft" then
+		self:SetSlot("craft", prof)
+	end
+end
+
+-- Auto mode: entering combat flips to "quest", starting to rest (inn or city) flips to "craft".
+-- Combat is only watched while another mode is on show.
+function WL:UpdateAutoWatch()
+	if not self.eventFrame then return end
+	local want = WowLinkDB.autoMode ~= false and self.char and self:ActiveSlot() ~= "quest" and self:Slots().quest ~= nil
+	if want and not self.watchingCombat then
+		pcall(self.eventFrame.RegisterEvent, self.eventFrame, "PLAYER_REGEN_DISABLED")
+	elseif not want and self.watchingCombat then
+		pcall(self.eventFrame.UnregisterEvent, self.eventFrame, "PLAYER_REGEN_DISABLED")
+	end
+	self.watchingCombat = want and true or false
 end
 
 -- c = { level, quest, questInLog, item, count, money, zone, skill, rank, flight }; all given must hold.
@@ -803,17 +1429,22 @@ function WL:CheckMet(c)
 end
 
 function WL:SyncGoalState()
-	local g = self:Goal()
-	self.goal = g
-	if not g then return end
-	local st = self.char.goalState
+	local g, slot = self:Goal()
+	self.goal, self.slot = g, slot
+	local c = self.char
+	c.goalStates = c.goalStates or {}
+	if not g then c.goalState = c.goalStates[slot]; self:UpdateAutoWatch(); return end
+	local st = c.goalStates[slot]
 	if not st or st.id ~= g.id then
-		self.char.goalState = { id = g.id, title = g.title, done = {}, received = time() }
+		st = { id = g.id, title = g.title, done = {}, received = time() }
+		c.goalStates[slot] = st
 		self:Log("New goal received: " .. tostring(g.title))
 		Print("New goal: |cffffd100" .. tostring(g.title) .. "|r")
 		if PlaySound and SOUNDKIT and SOUNDKIT.IG_QUEST_LIST_OPEN then pcall(PlaySound, SOUNDKIT.IG_QUEST_LIST_OPEN) end
 	end
-	self.char.goalState.title = g.title
+	st.title = g.title
+	c.goalState = st -- the shown slot's progress (the rest of the addon reads this)
+	self:UpdateAutoWatch()
 end
 
 function WL:Evaluate()
@@ -932,6 +1563,11 @@ end
 
 function WL:Sync()
 	if InCombatLockdown() then Print("Can't sync in combat."); return end
+	-- A reload mid-flight loses the game's land-early button, so wait until landed.
+	if UnitOnTaxi and UnitOnTaxi("player") then
+		Print("You're on a flight. Sync after you land (a reload now hides the land-early button).")
+		return
+	end
 	self:Snapshot()
 	ReloadUI()
 end
@@ -941,14 +1577,38 @@ end
 ------------------------------------------------------------------------
 
 local ev = CreateFrame("Frame")
+WL.eventFrame = ev
 local function Reg(e) pcall(ev.RegisterEvent, ev, e) end
 for _, e in ipairs({ "ADDON_LOADED", "PLAYER_LOGIN", "PLAYER_LOGOUT", "QUEST_LOG_UPDATE", "QUEST_TURNED_IN",
 	"QUEST_ACCEPTED", "PLAYER_LEVEL_UP", "BAG_UPDATE_DELAYED", "PLAYER_MONEY", "ZONE_CHANGED_NEW_AREA",
 	"ZONE_CHANGED", "SKILL_LINES_CHANGED", "PLAYER_DEAD", "CHAT_MSG_LOOT", "BANKFRAME_OPENED",
 	"BANKFRAME_CLOSED", "PLAYERBANKSLOTS_CHANGED", "PLAYERBANKBAGSLOTS_CHANGED", "TAXIMAP_OPENED", "TRADE_SKILL_SHOW", "TRADE_SKILL_UPDATE",
-	"TRADE_SKILL_LIST_UPDATE", "GUILD_ROSTER_UPDATE" }) do Reg(e) end
+	"TRADE_SKILL_LIST_UPDATE", "GUILD_ROSTER_UPDATE", "MAIL_SHOW", "MAIL_INBOX_UPDATE", "MAIL_CLOSED",
+	"MERCHANT_SHOW", "MERCHANT_UPDATE", "MERCHANT_CLOSED", "PLAYER_UPDATE_RESTING",
+	"TRAINER_SHOW", "TRAINER_UPDATE", "TRAINER_CLOSED", "CHAT_MSG_SKILL", "UNIT_SPELLCAST_SENT", "UNIT_SPELLCAST_SUCCEEDED",
+	"AUCTION_HOUSE_SHOW", "AUCTION_HOUSE_CLOSED", "REPLICATE_ITEM_LIST_UPDATE", "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED",
+	"AUCTION_HOUSE_BROWSE_RESULTS_ADDED", "COMMODITY_SEARCH_RESULTS_UPDATED", "ITEM_SEARCH_RESULTS_UPDATED",
+	"AUCTION_ITEM_LIST_UPDATE" }) do Reg(e) end
 
-ev:SetScript("OnEvent", function(_, event, a1, a2)
+ev:SetScript("OnEvent", function(_, event, a1, a2, a3, a4)
+	if event == "UNIT_SPELLCAST_SENT" then
+		if a1 == "player" then pcall(WL.GatherSent, WL, a1, a2, a3, a4) end
+		return
+	elseif event == "UNIT_SPELLCAST_SUCCEEDED" then
+		if a1 == "player" and WL.gatherPending then pcall(WL.GatherDone, WL, a1, a2, a3) end
+		return
+	elseif event == "AUCTION_HOUSE_SHOW" then
+		pcall(WL.AHOpened, WL)
+		return
+	elseif event == "AUCTION_HOUSE_CLOSED" then
+		pcall(WL.AHClosed, WL)
+		return
+	elseif event == "REPLICATE_ITEM_LIST_UPDATE" or event == "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED"
+		or event == "AUCTION_HOUSE_BROWSE_RESULTS_ADDED" or event == "COMMODITY_SEARCH_RESULTS_UPDATED"
+		or event == "ITEM_SEARCH_RESULTS_UPDATED" or event == "AUCTION_ITEM_LIST_UPDATE" then
+		pcall(WL.AHResults, WL, event, a1)
+		return
+	end
 	if event == "ADDON_LOADED" then
 		if a1 ~= "WowLink" then return end
 		WowLinkDB = WowLinkDB or {}
@@ -972,6 +1632,17 @@ ev:SetScript("OnEvent", function(_, event, a1, a2)
 		WL.char = WL.char or WowLinkDB.chars[WL.key]
 		WL.char.notes = WL.char.notes or {}
 		WL.char.journal = WL.char.journal or {}
+		-- earlier versions: one pasted goal and one progress record
+		local c = WL.char
+		if IsGoal(c.imported) then
+			c.pasted = c.pasted or {}
+			c.pasted[c.imported.slot or WL.DEFAULT_SLOT] = c.imported
+		end
+		c.imported = nil
+		if not c.goalStates then
+			c.goalStates = {}
+			if type(c.goalState) == "table" then c.goalStates[WL.DEFAULT_SLOT] = c.goalState end
+		end
 		WL.lastZone = GetZoneText()
 		ReadQuestLog() -- fill title cache
 		WL:SyncGoalState()
@@ -993,9 +1664,14 @@ ev:SetScript("OnEvent", function(_, event, a1, a2)
 		return
 	elseif event == "TRADE_SKILL_SHOW" or event == "TRADE_SKILL_UPDATE" or event == "TRADE_SKILL_LIST_UPDATE" then
 		-- coalesce bursts of updates into one read
+		if event == "TRADE_SKILL_SHOW" then WL.tradeShown = true end
 		if not WL.recipeTimer then
 			WL.recipeTimer = true
-			C_Timer.After(0.5, function() WL.recipeTimer = nil; WL:SaveRecipes() end)
+			C_Timer.After(0.5, function()
+				WL.recipeTimer = nil
+				WL:SaveRecipes()
+				if WL.tradeShown then WL.tradeShown = nil; WL:CraftWindowOpened() end
+			end)
 		end
 		return
 	elseif event == "GUILD_ROSTER_UPDATE" then
@@ -1004,6 +1680,38 @@ ev:SetScript("OnEvent", function(_, event, a1, a2)
 			C_Timer.After(30, function() WL.guildTimer = nil end)
 			pcall(WL.SaveGuild, WL)
 		end
+		return
+	elseif event == "TRAINER_SHOW" or event == "TRAINER_UPDATE" or event == "TRAINER_CLOSED" then
+		if event == "TRAINER_SHOW" then WL.trainerOpen = true end
+		if event == "TRAINER_CLOSED" then WL.trainerOpen = false; return end
+		if WL.trainerOpen and not WL.trainerTimer then -- filter clicks and purchases fire updates
+			WL.trainerTimer = true
+			C_Timer.After(0.5, function() WL.trainerTimer = nil; if WL.trainerOpen then pcall(WL.SaveTrainer, WL) end end)
+		end
+		return
+	elseif event == "PLAYER_REGEN_DISABLED" then
+		if WowLinkDB.autoMode ~= false then WL:SetSlot("quest", "combat") end
+		return
+	elseif event == "PLAYER_UPDATE_RESTING" then
+		if WowLinkDB.autoMode ~= false and IsResting and IsResting() and WL:ActiveSlot() ~= "craft" then
+			WL:SetSlot("craft", "resting")
+		end
+		return
+	elseif event == "MERCHANT_SHOW" or event == "MERCHANT_UPDATE" or event == "MERCHANT_CLOSED" then
+		if event == "MERCHANT_SHOW" then WL.merchantOpen = true end
+		if event == "MERCHANT_CLOSED" then WL.merchantOpen = false; return end
+		if WL.merchantOpen and not WL.merchantTimer then -- item info can arrive a moment later
+			WL.merchantTimer = true
+			C_Timer.After(0.5, function() WL.merchantTimer = nil; if WL.merchantOpen then pcall(WL.SaveMerchant, WL) end end)
+		end
+		return
+	elseif event == "MAIL_SHOW" or event == "MAIL_INBOX_UPDATE" or event == "MAIL_CLOSED" then
+		if event == "MAIL_SHOW" then WL.mailOpen = true end
+		if WL.mailOpen and not WL.mailTimer then -- inbox updates come in bursts
+			WL.mailTimer = true
+			C_Timer.After(0.5, function() WL.mailTimer = nil; if WL.mailOpen then pcall(WL.SaveMail, WL) end end)
+		end
+		if event == "MAIL_CLOSED" then pcall(WL.SaveMail, WL); WL.mailOpen = false end
 		return
 	elseif event == "BANKFRAME_OPENED" then
 		WL.bankOpen = true
@@ -1018,6 +1726,9 @@ ev:SetScript("OnEvent", function(_, event, a1, a2)
 		return
 	elseif event == "CHAT_MSG_LOOT" then
 		pcall(WL.RecordLoot, WL, a1)
+	elseif event == "CHAT_MSG_SKILL" then
+		pcall(WL.RecordSkillUp, WL, a1)
+		return
 	elseif event == "PLAYER_LEVEL_UP" then
 		WL:Log("Reached level " .. tostring(a1))
 	elseif event == "QUEST_TURNED_IN" then
@@ -1081,8 +1792,10 @@ end
 local HELP = {
 	"|cffffd100/wl copy|r - copy your progress to paste into ChatGPT, Claude or any AI chat",
 	"|cffffd100/wl paste|r - paste the AI's reply to load its goal",
-	"|cffffd100/wl sync|r - for AI agents using tools/wl.py: save progress and load new guidance (reloads UI)",
+	"|cffffd100/wl sync [note]|r - for AI agents using tools/wl.py: save progress and load new guidance (reloads UI), with an optional note",
 	"|cffffd100/wl note <text>|r - leave a note for your AI (|cffffd100/wl note|r lists, |cffffd100/wl note clear|r wipes)",
+	"|cffffd100/wl mode [name]|r - switch between your goals (e.g. quest / craft); also the [mode] link on the tracker",
+	"|cffffd100/wl automode|r - toggle auto switching: combat shows the quest goal; resting (inn or city) or a crafting profession window the craft goal",
 	"|cffffd100/wl way|r - set the waypoint for the current step",
 	"|cffffd100/wl autoway|r - toggle setting waypoints automatically",
 	"|cffffd100/wl tomtom|r - use TomTom's arrow when installed (on by default) or the game's map pin",
@@ -1097,6 +1810,7 @@ SlashCmdList.WOWLINK = function(msg)
 	cmd = cmd:lower()
 	local ui = WowLinkDB.ui
 	if cmd == "sync" then
+		if rest ~= "" then WL:AddNote(rest) end
 		WL:Sync()
 	elseif cmd == "copy" or cmd == "export" then
 		WL:OpenExport()
@@ -1111,6 +1825,12 @@ SlashCmdList.WOWLINK = function(msg)
 		else
 			WL:AddNote(rest)
 		end
+	elseif cmd == "mode" then
+		if rest == "" then WL:CycleSlot() else WL:SetSlot(rest:lower()) end
+	elseif cmd == "automode" then
+		WowLinkDB.autoMode = (WowLinkDB.autoMode == false)
+		WL:UpdateAutoWatch()
+		Print("Auto mode " .. (WowLinkDB.autoMode and "on: combat shows your quest goal; resting (inn or city) or opening a crafting profession shows your craft goal" or "off") .. ".")
 	elseif cmd == "way" then
 		if WL.goal and WL.current then WL:SetWaypoint(WL.goal.steps[WL.current]) else Print("No current step.") end
 	elseif cmd == "chatlog" or cmd == "combatlog" then

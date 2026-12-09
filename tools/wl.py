@@ -8,14 +8,21 @@
                                                         (default: since you last asked; history in snapshots/)
   python tools/wl.py chars                              characters with snapshots
   python tools/wl.py done QUESTID... [--char CHAR]      has the character turned these in?
-  python tools/wl.py goal CHAR FILE|- [--keep-id]       set the current goal (validates, writes Inbox.lua);
-                                                        FILE may be a whole AI reply containing a ```json block
-  python tools/wl.py show CHAR                          print the current goal JSON
-  python tools/wl.py clear CHAR                         remove the goal
+  python tools/wl.py goal CHAR FILE|- [--slot NAME] [--keep-id] [--clip]   set a goal (validates, writes Inbox.lua);
+                                                        FILE may be a whole AI reply containing a ```json block.
+                                                        --slot: which goal (default quest; e.g. craft); the player
+                                                        switches between them in game. --clip: also copy it for /wl paste
+  python tools/wl.py show CHAR [--slot NAME]            print a goal's JSON
+  python tools/wl.py clear CHAR [--slot NAME]           remove a goal
   python tools/wl.py loot [CHAR] [--all]                recent drops with stats vs. equipped, plus live chat-log loot
   python tools/wl.py chat [N] [--grep REGEX]            tail the game's chat log (Logs/WoWChatLog.txt, live)
   python tools/wl.py combat [MINUTES] [CHAR]            kills, damage taken, deaths from the live combat log
   python tools/wl.py guild [CHAR] [--online] [--levels 25-35] [--grep TEXT]   guild roster: level, class, rank, last seen, notes
+  python tools/wl.py vendors [TEXT] [--item TEXT]       vendors seen (any character): where, and what they sell at what price
+  python tools/wl.py flips [--min 50s] [--recipes|--crafts|--arb]  vendor buys, crafts and AH-to-AH trades that make money
+  python tools/wl.py ah [TEXT|ID]          AH prices by city (faction vs. neutral); no argument lists the AHs seen
+  python tools/wl.py trainers [TEXT] [--all]            trainers seen: where, and what they teach at what cost and level
+  python tools/wl.py nodes [TEXT] [--herb|--mining]      ore and herb spots gathered (when a gather cast succeeds), by zone
   python tools/wl.py talents [CHAR]                    every talent: rank, row, tooltip text
   python tools/wl.py verdict CHAR ITEMID "text"|--clear  the AI's one-line verdict, shown in that item's tooltip
   python tools/wl.py render                             rebuild Inbox.lua from goals/ and verdicts/
@@ -316,7 +323,28 @@ def load_db():
     # early addon versions keyed "Name-" when the client gave no realm
     db["chars"] = {k.rstrip("-"): v for k, v in (db.get("chars") or {}).items()}
     record_history(db)
+    apply_faction_prices(db)
     return db, p
+
+
+def apply_faction_prices(db):
+    """Every recorded item price (bags, bank, mail, loot, vendor stock) becomes the faction AH's,
+    where a per-city book has one: Auctionator's own price may come from a neutral (goblin) AH."""
+    fb = faction_book(db)
+    if not fb:
+        return
+
+    def walk(o):
+        if isinstance(o, dict):
+            i = o.get("id")
+            if "ah" in o and isinstance(i, int) and i in fb:
+                o["ah"], o["ahAge"] = fb[i][0], fb[i][1]
+            for v in o.values():
+                walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+    walk({k: v for k, v in db.items() if k not in ("prices", "ahPrices", "ahCities")})
 
 
 def resolve_char(name, db, allow_new=False):
@@ -362,17 +390,99 @@ def coins(c):
     return " ".join(x for x in [f"{g}g" if g else "", f"{s}s" if s else "", f"{cp}c"] if x)
 
 
-def load_goal(key):
-    p = GOALS / f"{key}.json"
+DEFAULT_SLOT = "quest"
+
+
+def goal_path(key, slot=DEFAULT_SLOT):
+    return GOALS / (f"{key}.json" if slot == DEFAULT_SLOT else f"{key}.{slot}.json")
+
+
+def load_goal(key, slot=DEFAULT_SLOT):
+    p = goal_path(key, slot)
     return json.loads(p.read_text(encoding="utf-8")) if p.exists() else None
 
 
+def goal_files():
+    """{char key: {slot: goal}} from goals/*.json (Name.json = quest slot, Name.craft.json = craft slot)."""
+    out = {}
+    for p in sorted(GOALS.glob("*.json")):
+        key, _, slot = p.stem.partition(".")
+        out.setdefault(key, {})[slot or DEFAULT_SLOT] = json.loads(p.read_text(encoding="utf-8"))
+    return out
+
+
+def char_goals(key, c):
+    """{slot: (goal, state)} as the addon sees them: goal file or pasted goal, whichever is newer."""
+    goals = dict(goal_files().get(key) or {})
+    pasted = dict(c.get("pasted") or {})
+    imp = c.get("imported")  # earlier addon versions: one pasted goal
+    if isinstance(imp, dict) and imp.get("steps"):
+        pasted.setdefault(imp.get("slot") or DEFAULT_SLOT, imp)
+    for slot, g in pasted.items():
+        if isinstance(g, dict) and g.get("steps") and (slot not in goals or g.get("updated", 0) >= goals[slot].get("updated", 0)):
+            goals[slot] = g
+    states = c.get("goalStates") or {}
+    if not states and c.get("goalState"):
+        states = {DEFAULT_SLOT: c["goalState"]}
+    return {slot: (g, states.get(slot) or {}) for slot, g in goals.items()}
+
+
+def active_slot(c, goals):
+    want = c.get("slot") or DEFAULT_SLOT
+    if want in goals:
+        return want
+    order = sorted(goals, key=lambda k: ({"quest": 0, "craft": 1}.get(k, 9), k))
+    return order[0] if order else want
+
+
+def parse_slot(args):
+    """Pull --slot NAME out of args; returns (slot, rest)."""
+    slot, rest, i = DEFAULT_SLOT, [], 0
+    while i < len(args):
+        if args[i] == "--slot" and i + 1 < len(args):
+            slot = args[i + 1].lower()
+            i += 2
+            continue
+        rest.append(args[i])
+        i += 1
+    if not re.fullmatch(r"[a-z]{1,12}", slot):
+        die("slot names are letters only, e.g. quest, craft")
+    return slot, rest
+
+
 # ---------------------------------------------------------------- snapshot history (for `changes`)
+
+def mail_items(mail):
+    """All attachments in the last mailbox read, as one item list."""
+    return [x for m in (mail or {}).get("letters") or [] for x in m.get("items") or []]
+
+
+def fmt_mail(c, w):
+    mail = c.get("mail") or {}
+    letters = mail.get("letters")
+    if letters is None:
+        w("\nMailbox: not seen yet (recorded when the player opens a mailbox).")
+        return
+    w(f"\n## Mailbox ({len(letters)} letters, as of {ago(mail.get('t'))})")
+    for m in letters:
+        bits = [f"from {m.get('from') or '?'}: {m.get('subject') or ''}".rstrip(": ")]
+        if m.get("money"):
+            bits.append(f"money {coins(m['money'])}")
+        if m.get("cod"):
+            bits.append(f"COD {coins(m['cod'])}")
+        if m.get("items"):
+            bits.append("; ".join(f"{x.get('name')} x{x.get('n') or 1} (#{x.get('id')}"
+                                  f"{', AH ~' + coins(x['ah']) if x.get('ah') else ''})" for x in m["items"]))
+        if m.get("days") is not None:
+            bits.append(f"{m['days']:g}d left")
+        w("- " + " | ".join(bits))
+
 
 def inv_record(c):
     """The parts of a character worth diffing, in a compact form."""
     s = c.get("snapshot") or {}
     bank = c.get("bank") or {}
+    mail = c.get("mail") or {}
     def items(lst):
         out = {}
         for b in lst or []:
@@ -386,6 +496,7 @@ def inv_record(c):
         "money": s.get("money"), "zone": s.get("zone"),
         "bags": items(s.get("bags")),
         "bankT": bank.get("t"), "bank": items(bank.get("items")) if bank.get("items") is not None else None,
+        "mailT": mail.get("t"), "mail": items(mail_items(mail)) if mail.get("letters") is not None else None,
         "equipment": {e.get("equipSlot"): {"id": e.get("id"), "name": e.get("name")}
                       for e in s.get("equipment") or [] if e.get("equipSlot")},
         "skills": {x.get("name"): x.get("rank") for x in s.get("skills") or [] if x.get("name")},
@@ -415,6 +526,26 @@ def record_history(db):
                 q.unlink()
     except OSError:
         pass
+
+
+def fmt_steps(goal, st):
+    done = st.get("done") or {}
+    if isinstance(done, list):
+        done = {str(i + 1): v for i, v in enumerate(done)}
+    lines, first = [], True
+    for i, step in enumerate(goal["steps"], 1):
+        d = done.get(str(i))
+        if d:
+            mark = f"[x] (auto {ago(d.get('t'))})" if d.get("how") == "auto" else f"[x] (ticked by player {ago(d.get('t'))})"
+        elif d is False:
+            mark = "[>] current (player unticked)" if first else "[ ] (player unticked)"
+            first = False
+        elif first:
+            mark, first = "[>] current", False
+        else:
+            mark = "[ ]"
+        lines.append(f"  {i}. {mark} {step['text']}")
+    return lines
 
 
 def cmd_status(args):
@@ -448,39 +579,37 @@ def cmd_status(args):
     if s.get("talentPoints"):
         w(f"Unspent talent points: {s['talentPoints']}")
 
-    goal, st = load_goal(key), c.get("goalState") or {}
-    imp = c.get("imported")  # pasted in game with /wl paste; newest goal wins, as in the addon
-    if isinstance(imp, dict) and (not goal or imp.get("updated", 0) >= goal.get("updated", 0)):
-        goal = imp
+    goals = char_goals(key, c)
+    slot = active_slot(c, goals)
+    goal, st = goals.get(slot, (None, {}))
+    multi = len(goals) > 1
     w("")
     if goal:
         synced = st.get("id") == goal.get("id")
-        w(f"## Current goal #{goal['id']}: {goal['title']}  (written {ago(goal.get('updated'))}"
+        w(f"## Current goal{f' [{slot}]' if multi else ''} #{goal['id']}: {goal['title']}  (written {ago(goal.get('updated'))}"
           + (f", in game since {ago(st.get('received'))})" if synced else ", NOT in game yet: player needs /wl sync)"))
-        done = st.get("done") or {}
-        if isinstance(done, list):
-            done = {str(i + 1): v for i, v in enumerate(done)}
-        first = True
-        for i, step in enumerate(goal["steps"], 1):
-            d = done.get(str(i)) if synced else None
-            if d:
-                mark = f"[x] (auto {ago(d.get('t'))})" if d.get("how") == "auto" else f"[x] (ticked by player {ago(d.get('t'))})"
-            elif d is False:
-                mark = "[>] current (player unticked)" if first else "[ ] (player unticked)"
-                first = False
-            elif first:
-                mark, first = "[>] current", False
-            else:
-                mark = "[ ]"
-            w(f"  {i}. {mark} {step['text']}")
+        for line in fmt_steps(goal, st if synced else {}):
+            w(line)
         if synced and st.get("completed"):
             w(f"  GOAL COMPLETE {ago(st['completed'])}")
     else:
         w("## No current goal")
+    for other in sorted(goals):
+        if other == slot:
+            continue
+        og, ost = goals[other]
+        osynced = ost.get("id") == og.get("id")
+        odone = ost.get("done") if osynced else None
+        ndone = sum(1 for v in (odone.values() if isinstance(odone, dict) else (odone or [])) if v)
+        w(f"\n## Other goal [{other}] #{og['id']}: {og['title']}  ({ndone}/{len(og['steps'])} done"
+          + ("" if osynced else ", not opened in game yet") + "; the player switches with the tracker's mode link)")
+        if "--full" in args:
+            for line in fmt_steps(og, ost if osynced else {}):
+                w(line)
 
     notes = c.get("notes") or []
     if notes:
-        since = (goal or {}).get("updated", 0)
+        since = max([0] + [g.get("updated", 0) for g, _ in goals.values()])
         w("\n## Notes from the player (/wl note)")
         for n in notes[-15:]:
             w(f"- {'NEW ' if n.get('t', 0) >= since else ''}{ago(n.get('t'))}: {n.get('text')}")
@@ -503,6 +632,23 @@ def cmd_status(args):
     prof = [x for x in sk if x.get("cat") in ("Professions", "Secondary Skills")]
     if prof:
         w("\n## Professions: " + ", ".join(f"{x['name']} {x.get('rank')}/{x.get('max')}" for x in prof))
+    ups = c.get("skillUps") or {}
+    listed = {x.get("name") for x in sk}
+    ups = {k: v for k, v in ups.items() if k not in listed and isinstance(v, dict)}
+    if ups:
+        cap = f", cap {5 * s['level']}" if isinstance(s.get("level"), int) else ""
+        w(f"Other skills (last skill-up message{cap}): " + ", ".join(
+            f"{k} {v.get('rank')} ({ago(v.get('t'))})" for k, v in sorted(ups.items())))
+    weap = [x for x in sk if "weapon" in str(x.get("cat") or "").lower() or x.get("name") == "Defense"]
+    if weap:
+        w("Weapon skills: " + ", ".join(f"{x['name']} {x.get('rank')}/{x.get('max')}" for x in weap
+                                       if (x.get("rank") or 0) > 1))
+    if full and s.get("skillAPI"):
+        w("Skill API probe: " + ", ".join(s["skillAPI"]))
+    if full and s.get("skillInfoKeys"):
+        w("C_SkillInfo fields: " + s["skillInfoKeys"])
+    if full and s.get("skillInfoRaw") and not weap:
+        w("C_SkillInfo raw: " + s["skillInfoRaw"])
     for t in s.get("talents") or []:
         parts = ", ".join(f"{x.get('name')} {x.get('rank')}/{x.get('max')}" for x in t.get("list") or [])
         w(f"Talents, {t.get('name')} {t.get('spent')}" + (f": {parts}" if parts else ""))
@@ -541,6 +687,7 @@ def cmd_status(args):
             w("; ".join(f"{b.get('name')} x{b.get('n')} (#{b.get('id')}{', AH ~' + coins(b['ah']) if b.get('ah') else ''})" for b in items))
         else:
             w("\nBank: not seen yet (recorded when the player opens their bank).")
+        fmt_mail(c, w)
         recipes = c.get("recipes") or {}
         for prof, r in (recipes.items() if isinstance(recipes, dict) else []):
             lst = r.get("list") or []
@@ -567,9 +714,10 @@ def cmd_chars(args):
     print(f"(from {path})")
     for k, c in sorted((db.get("chars") or {}).items()):
         s = c.get("snapshot") or {}
-        g = load_goal(k)
+        gs = char_goals(k, c)
+        desc = "; ".join(f"[{sl}] #{g['id']}: {g['title']}" for sl, (g, _) in sorted(gs.items()))
         print(f"{k}: level {s.get('level')} {s.get('class')} in {s.get('zone')}, snapshot {ago(s.get('t'))}"
-              + (f", goal #{g['id']}: {g['title']}" if g else ", no goal"))
+              + (f", goals {desc}" if gs else ", no goal"))
 
 
 def cmd_done(args):
@@ -609,6 +757,15 @@ def fmt_stats(st):
                      for k, v in sorted(st.items()))
 
 
+def fmt_fx(fx):
+    """Equip / Use / Chance on hit lines from the item's tooltip (procs that GetItemStats leaves out)."""
+    if isinstance(fx, dict):  # Lua arrays can arrive as {1: ..., 2: ...}
+        fx = [fx[k] for k in sorted(fx)]
+    if not fx:
+        return ""
+    return "; " + "; ".join(str(f) for f in fx)
+
+
 def fmt_item(x):
     trade = ""
     b = x.get("bound")
@@ -624,7 +781,8 @@ def fmt_item(x):
         age = x.get("ahAge")
         trade += f", AH ~{coins(x['ah'])}" + ("" if age is None else (" seen today" if age == 0 else f" seen {age}d ago"))
     return (f"{x.get('name')} #{x.get('id')} [{QUALITY.get(x.get('q'), '?')} {x.get('sub') or x.get('type') or ''}"
-            f" {x.get('slot') or ''}, ilvl {x.get('ilvl')}, req {x.get('req')}{trade}]: {fmt_stats(x.get('stats'))}")
+            f" {x.get('slot') or ''}, ilvl {x.get('ilvl')}, req {x.get('req')}{trade}]: {fmt_stats(x.get('stats'))}"
+            f"{fmt_fx(x.get('fx'))}")
 
 
 def chat_log_path():
@@ -669,7 +827,9 @@ def cmd_loot(args):
             e = equipped.get(slot)
             print(f"    vs {slot}: " + (fmt_item(e) if e else "(empty)"))
     bank = c.get("bank") or {}
-    for label, items in (("bags", s.get("bags")), (f"bank (as of {ago(bank.get('t'))})", bank.get("items"))):
+    mail = c.get("mail") or {}
+    for label, items in (("bags", s.get("bags")), (f"bank (as of {ago(bank.get('t'))})", bank.get("items")),
+                         (f"mailbox (as of {ago(mail.get('t'))})", mail_items(mail))):
         gear = [b for b in items or [] if b.get("slot")]
         if gear:
             print(f"\n## Unequipped gear in {label}")
@@ -750,9 +910,11 @@ def cmd_changes(args):
 
     # Items: net change across bags + bank, then what only moved between them.
     bank_seen = cur.get("bank") is not None and old.get("bank") is not None
+    mail_seen = cur.get("mail") is not None and old.get("mail") is not None
     def total(r):
         t = {}
-        for src in (r.get("bags") or {}, (r.get("bank") or {}) if bank_seen else {}):
+        for src in (r.get("bags") or {}, (r.get("bank") or {}) if bank_seen else {},
+                    (r.get("mail") or {}) if mail_seen else {}):
             for k, v in src.items():
                 t.setdefault(k, {"name": v["name"], "n": 0})["n"] += v["n"]
         return t
@@ -762,7 +924,7 @@ def cmd_changes(args):
     fmt = lambda ks: "; ".join(f"{names[k]} {delta[k]:+d} (#{k})" for k in sorted(ks, key=lambda k: names[k] or ""))
     gained = [k for k, v in delta.items() if v > 0]
     lost = [k for k, v in delta.items() if v < 0]
-    scope = "bags + bank" if bank_seen else "bags only (no bank record to compare)"
+    scope = ("bags + bank" if bank_seen else "bags only (no bank record to compare)") + (" + mailbox" if mail_seen else "")
     print(f"\n## Items, {scope}")
     if old.get("bankT") == cur.get("bankT") and bank_seen:
         print(f"(bank last opened {ago(cur.get('bankT'))}: bank moves since then show up as bag changes)")
@@ -777,6 +939,15 @@ def cmd_changes(args):
                 moved.append(f"{names[k]} {dn:+d}")
         if moved:
             print("Bank (+ deposited, - withdrawn): " + "; ".join(sorted(moved)))
+    if mail_seen and old.get("mailT") != cur.get("mailT"):
+        om, cm = old.get("mail") or {}, cur.get("mail") or {}
+        moved = []
+        for k in set(om) | set(cm):
+            dn = cm.get(k, {}).get("n", 0) - om.get(k, {}).get("n", 0)
+            if dn and delta.get(k, 0) != dn:
+                moved.append(f"{names[k]} {dn:+d}")
+        if moved:
+            print("Mailbox (+ arrived, - taken out): " + "; ".join(sorted(moved)))
 
     eo, ec = old.get("equipment") or {}, cur.get("equipment") or {}
     eq = [f"{s}: {(eo.get(s) or {}).get('name') or '(empty)'} -> {(ec.get(s) or {}).get('name') or '(empty)'}"
@@ -985,9 +1156,7 @@ def validate(g):
 
 
 def render_inbox():
-    entries = {}
-    for p in sorted(GOALS.glob("*.json")):
-        entries[p.stem] = json.loads(p.read_text(encoding="utf-8"))
+    entries = {key: {"slots": slots} for key, slots in goal_files().items()}
     items, stamps = {}, {}
     for p in sorted(VERDICTS.glob("*.json")):
         v = json.loads(p.read_text(encoding="utf-8"))
@@ -1030,9 +1199,10 @@ def extract_json(raw):
 
 def cmd_goal(args):
     keep = "--keep-id" in args
-    args = [a for a in args if a != "--keep-id"]
+    clip = "--clip" in args
+    slot, args = parse_slot([a for a in args if a not in ("--keep-id", "--clip")])
     if len(args) != 2:
-        die("usage: wl.py goal CHAR FILE.json|- [--keep-id]")
+        die("usage: wl.py goal CHAR FILE.json|- [--slot NAME] [--keep-id] [--clip]")
     db, _ = load_db()
     key = resolve_char(args[0], db, allow_new=True)
     raw = sys.stdin.read() if args[1] == "-" else Path(args[1]).read_text(encoding="utf-8")
@@ -1045,19 +1215,19 @@ def cmd_goal(args):
     if errs:
         die("goal rejected:\n  " + "\n  ".join(errs))
     g = ascii_fix(g)
-    old = load_goal(key)
-    sv_id = (((db or {}).get("chars") or {}).get(key) or {}).get("goalState", {}).get("id") or 0
+    old = load_goal(key, slot)
+    cdata = (((db or {}).get("chars") or {}).get(key) or {})
+    sv_id = max([0] + [(st or {}).get("id") or 0 for st in (cdata.get("goalStates") or {}).values()]
+                + [(cdata.get("goalState") or {}).get("id") or 0])
     if keep and old:
         gid = old["id"]
     else:
-        gid = max(old["id"] if old else 0, sv_id) + 1
+        gid = max([old["id"] if old else 0, sv_id] + [x.get("id", 0) for x in (goal_files().get(key) or {}).values()]) + 1
         if old:
-            hist = GOALS / "history" / key
-            hist.mkdir(parents=True, exist_ok=True)
-            (hist / f"{old['id']:04d}.json").write_text(json.dumps(old, indent=2, ensure_ascii=False), encoding="utf-8")
+            archive_goal(key, slot, old)
     goal = {"id": gid, "updated": int(time.time()), **g}
     GOALS.mkdir(exist_ok=True)
-    (GOALS / f"{key}.json").write_text(json.dumps(goal, indent=2, ensure_ascii=False), encoding="utf-8")
+    goal_path(key, slot).write_text(json.dumps(goal, indent=2, ensure_ascii=False), encoding="utf-8")
     if verdicts:
         path = VERDICTS / f"{key}.json"
         data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
@@ -1066,30 +1236,57 @@ def cmd_goal(args):
         path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
         print(f"{len(verdicts)} item verdict(s) saved.")
     render_inbox()
-    print(f"Goal #{gid} for {key}: {goal['title']} ({len(goal['steps'])} steps)"
+    print(f"Goal #{gid} for {key} [{slot}]: {goal['title']} ({len(goal['steps'])} steps)"
           + (" [revised in place, progress kept]" if keep and old else ""))
+    if clip:
+        paste = {k: goal[k] for k in ("title", "summary", "steps", "tips") if k in goal}
+        paste["slot"] = slot
+        if verdicts:
+            paste["verdicts"] = verdicts
+        if copy_to_clipboard(json.dumps(paste, ensure_ascii=True, separators=(",", ":"))):
+            print("Copied to the clipboard. Player: /wl paste, Ctrl+V, Load goal (no reload needed;"
+                  " manual ticks start fresh). Or /wl sync.")
+            return
+        print("(couldn't reach the clipboard)")
     print("Player: type /wl sync in game (or /reload) to load it.")
 
 
+def archive_goal(key, slot, old):
+    hist = GOALS / "history" / key
+    hist.mkdir(parents=True, exist_ok=True)
+    name = f"{old['id']:04d}.json" if slot == DEFAULT_SLOT else f"{slot}-{old['id']:04d}.json"
+    (hist / name).write_text(json.dumps(old, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def copy_to_clipboard(text):
+    for cmd in (["clip"], ["pbcopy"], ["wl-copy"], ["xclip", "-selection", "clipboard"]):
+        try:
+            data = ("\ufeff" + text).encode("utf-16-le") if cmd == ["clip"] else text.encode("utf-8")
+            if subprocess.run(cmd, input=data, capture_output=True).returncode == 0:
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def cmd_show(args):
+    slot, args = parse_slot(args)
     db, _ = load_db()
     key = resolve_char(args[0] if args else None, db)
-    g = load_goal(key)
-    print(json.dumps(g, indent=2, ensure_ascii=False) if g else f"no goal for {key}")
+    g = load_goal(key, slot)
+    print(json.dumps(g, indent=2, ensure_ascii=False) if g else f"no {slot} goal for {key}")
 
 
 def cmd_clear(args):
+    slot, args = parse_slot(args)
     db, _ = load_db()
     key = resolve_char(args[0] if args else None, db)
-    p = GOALS / f"{key}.json"
+    p = goal_path(key, slot)
     if p.exists():
-        old = json.loads(p.read_text(encoding="utf-8"))
-        hist = GOALS / "history" / key
-        hist.mkdir(parents=True, exist_ok=True)
-        (hist / f"{old['id']:04d}.json").write_text(json.dumps(old, indent=2, ensure_ascii=False), encoding="utf-8")
+        archive_goal(key, slot, json.loads(p.read_text(encoding="utf-8")))
         p.unlink()
     render_inbox()
-    print(f"Cleared goal for {key}.")
+    print(f"Cleared the {slot} goal for {key}.")
 
 
 # ---------------------------------------------------------------- lua checks / install
@@ -1256,10 +1453,484 @@ def cmd_guild(args):
         print(f"- {m.get('name')}: {m.get('level')} {m.get('class')}, {m.get('rank')}, {seen}{where}{note}")
 
 
+def vendor_item_line(x):
+    bits = [coins(x["price"]) if x.get("price") else "no gold price"]
+    if x.get("stack"):
+        bits[0] += f" for {x['stack']}"
+    if x.get("altCost"):
+        bits.append("plus tokens/items")
+    if x.get("limited") is not None:
+        bits.append(f"limited: {x['limited']} left")
+    if x.get("unusable"):
+        bits.append("red (can't use/learn yet)")
+    if x.get("ah"):
+        age = x.get("ahAge")
+        bits.append(f"AH ~{coins(x['ah'])}" + ("" if age is None else (" seen today" if age == 0 else f" seen {age}d ago")))
+    gear = ""
+    if x.get("slot"):
+        gear = (f" [{x.get('sub') or ''} {x['slot']}, ilvl {x.get('ilvl')}, req {x.get('req')}]: {fmt_stats(x.get('stats'))}"
+                f"{fmt_fx(x.get('fx'))}")
+    elif x.get("type") == "Recipe":
+        gear = " [recipe]"
+    iid = f" #{x['id']}" if x.get("id") else ""
+    return f"{x.get('name')}{iid}: {', '.join(bits)}{gear}"
+
+
+def vendor_where(v):
+    sub = f" > {v['subzone']}" if v.get("subzone") and v.get("subzone") != v.get("zone") else ""
+    pos = f" @ {v['x']}, {v['y']}" if v.get("x") is not None else ""
+    m = f" [map {v['map']}]" if v.get("map") else ""
+    return f"{v.get('npc')}, {v.get('zone')}{sub}{m}{pos}"
+
+
+def cmd_nodes(args):
+    """nodes [TEXT] [--herb|--mining]: ore and herb nodes the player has gathered, by zone and node type."""
+    kind = None
+    rest = []
+    for a in args:
+        if a in ("--herb", "--herbs"):
+            kind = "herb"
+        elif a in ("--mining", "--ore"):
+            kind = "mining"
+        else:
+            rest.append(a)
+    text = " ".join(rest).lower()
+    db, _ = load_db()
+    recs = list(((db or {}).get("nodes") or {}).values())
+    if not recs:
+        die("no nodes recorded yet: mine or pick herbs in game, then /wl sync")
+    recs = [r for r in recs if (not kind or r.get("kind") == kind)
+            and (not text or text in f"{r.get('node')} {r.get('zone')} {r.get('map')}".lower())]
+    if not recs:
+        die(f"no nodes match '{text}'")
+    zones = {}
+    for r in recs:
+        zones.setdefault((r.get("zone") or "?", r.get("map")), []).append(r)
+    total = sum(len(r.get("spots") or []) for r in recs)
+    print(f"# {total} gathering spot(s) in {len(zones)} zone(s). Coordinates are map 0-100, safe for waypoints;"
+          " nodes respawn at nearby spots, so a cluster marks a route, not a fixed node.")
+    for (zone, m), rs in sorted(zones.items(), key=lambda z: z[0][0]):
+        n = sum(len(r.get("spots") or []) for r in rs)
+        print(f"\n## {zone} [map {m}]: {n} spot(s)")
+        for r in sorted(rs, key=lambda r: -len(r.get("spots") or [])):
+            spots = sorted(r.get("spots") or [], key=lambda s: (s.get("x"), s.get("y")))
+            seen = sum(s.get("n") or 1 for s in spots)
+            last = max((s.get("t") or 0) for s in spots) if spots else 0
+            print(f"- {r.get('node')} ({r.get('kind')}): {len(spots)} spot(s), gathered {seen}x, last {ago(last)}")
+            if text or len(zones) == 1:
+                for s in spots:
+                    sub = f" {s['sub']}" if s.get("sub") else ""
+                    times = f" x{s['n']}" if (s.get("n") or 1) > 1 else ""
+                    print(f"    {s.get('x')}, {s.get('y')}{sub}{times}")
+    if not text and len(zones) > 1:
+        print("\n(Name a zone or node, e.g. `nodes badlands` or `nodes mithril`, to list coordinates.)")
+
+
+def cmd_vendors(args):
+    """vendors [TEXT] [--item TEXT]: vendors the addon has seen, on any character."""
+    item = None
+    rest = []
+    i = 0
+    while i < len(args):
+        if args[i] == "--item" and i + 1 < len(args):
+            item = args[i + 1].lower()
+            i += 2
+            continue
+        rest.append(args[i])
+        i += 1
+    db, _ = load_db()
+    vs = list(((db or {}).get("vendors") or {}).values())
+    if not vs:
+        die("no vendors recorded yet: open a merchant window in game, then /wl sync")
+    if item:
+        hits = [(x, v) for v in vs for x in (v.get("items") or []) if item in (x.get("name") or "").lower()]
+        hits.sort(key=lambda h: (h[0].get("name") or "", h[0].get("price") or 0))
+        print(f"# '{item}' at {len(hits)} vendor listing(s)")
+        for x, v in hits:
+            print(f"- {vendor_item_line(x)}  -- {vendor_where(v)} (seen {ago(v.get('t'))})")
+        return
+    text = " ".join(rest).lower()
+    shown = [v for v in vs if not text or text in " ".join(str(v.get(k) or "") for k in ("npc", "zone", "subzone")).lower()]
+    shown.sort(key=lambda v: (v.get("zone") or "", v.get("npc") or ""))
+    if not text:
+        print(f"# {len(vs)} vendor(s) seen. Use: vendors NAME-OR-ZONE for stock, vendors --item TEXT to find an item")
+        for v in shown:
+            print(f"- {vendor_where(v)}: {len(v.get('items') or [])} items (seen {ago(v.get('t'))}, by {v.get('by')})")
+        return
+    if not shown:
+        die(f"no vendor matches '{text}'")
+    for v in shown:
+        print(f"## {vendor_where(v)}  (seen {ago(v.get('t'))}, by {v.get('by')})")
+        for x in v.get("items") or []:
+            print(f"- {vendor_item_line(x)}")
+        print()
+
+
+def parse_coins(s):
+    """'1g50s', '75s', '20c' or plain copper -> copper."""
+    s = s.strip().lower()
+    if s.isdigit():
+        return int(s)
+    m = re.fullmatch(r"(?:(\d+)g)?\s*(?:(\d+)s)?\s*(?:(\d+)c)?", s)
+    if not m or not any(m.groups()):
+        die(f"can't read amount '{s}': use e.g. 1g50s, 75s or copper")
+    g, sv, c = (int(v or 0) for v in m.groups())
+    return g * 10000 + sv * 100 + c
+
+
+AH_CUT = 0.05  # the auction house keeps 5% of the sale (deposit not counted)
+
+
+def ah_cities(db):
+    """City -> {id: (copper, time seen)} from the per-city AH books, and city -> info (neutral, t)."""
+    books = {}
+    for city, b in ((db or {}).get("ahPrices") or {}).items():
+        books[city] = {int(k): (e["p"], e.get("t")) for k, e in (b or {}).items() if isinstance(e, dict) and e.get("p")}
+    return books, ((db or {}).get("ahCities") or {})
+
+
+def faction_book(db):
+    """Item id -> (copper, age in days, city): newest price seen at a faction (non-neutral) AH."""
+    books, info = ah_cities(db)
+    out, now = {}, time.time()
+    for city, b in books.items():
+        if (info.get(city) or {}).get("neutral"):
+            continue
+        for i, (p, t) in b.items():
+            if i not in out or (t or 0) > (out[i][3] or 0):
+                out[i] = (p, int((now - t) // 86400) if t else None, city, t)
+    return {i: r[:3] for i, r in out.items()}
+
+
+def ah_book(db):
+    """Item id -> (AH copper, age in days or None). Your faction's AH first (per-city books), then
+    Auctionator's merged price (which a neutral AH visit can overwrite), then prices on vendor stock."""
+    book = {}
+    for k, e in ((db or {}).get("prices") or {}).items():
+        if isinstance(e, dict) and e.get("p"):
+            book[int(k)] = (e["p"], e.get("a"))
+    for v in ((db or {}).get("vendors") or {}).values():
+        for x in v.get("items") or []:
+            if x.get("id") and x.get("ah") and x["id"] not in book:
+                book[x["id"]] = (x["ah"], x.get("ahAge"))
+    for i, (p, age, _city) in faction_book(db).items():
+        book[i] = (p, age)
+    return book
+
+
+def item_names(db):
+    """Item id -> name, from vendor stock and recorded recipes and reagents."""
+    names = {}
+    for v in ((db or {}).get("vendors") or {}).values():
+        for x in v.get("items") or []:
+            if x.get("id") and x.get("name"):
+                names[x["id"]] = x["name"]
+    for c in ((db or {}).get("chars") or {}).values():
+        for prof in (c.get("recipes") or {}).values() if isinstance(c.get("recipes"), dict) else ():
+            for r in prof.get("list") or []:
+                if r.get("id") and r.get("name"):
+                    names.setdefault(r["id"], r["name"])
+                for g in r.get("reagents") or []:
+                    if g.get("id") and g.get("name"):
+                        names[g["id"]] = g["name"]
+
+    def walk(o):  # bags, bank, mail, loot: any record with an id and a name
+        if isinstance(o, dict):
+            i, n = o.get("id"), o.get("name")
+            if isinstance(i, int) and isinstance(n, str) and n:
+                names.setdefault(i, n)
+            for v in o.values():
+                walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+    walk((db or {}).get("chars") or {})
+    return names
+
+
+def cmd_ah(args):
+    """ah [TEXT|ID]: AH prices by city. No argument lists the AHs seen; TEXT or ID shows each city's price."""
+    db, _ = load_db()
+    books, info = ah_cities(db)
+    if not books:
+        print("No per-city AH prices yet: they are recorded when the AH window closes (needs Auctionator).")
+        return
+    now = time.time()
+    if not args:
+        for city in sorted(books):
+            i = info.get(city) or {}
+            kind = "neutral" if i.get("neutral") else (i.get("faction") or "faction")
+            print(f"- {city} ({kind}): {len(books[city])} prices, last visit {ago(i.get('t'))}, "
+                  f"{i.get('last', 0)} updated then")
+        return
+    q = " ".join(args).lower()
+    names = item_names(db)
+    ids = [int(q)] if q.isdigit() else [i for i, n in names.items() if q in n.lower()]
+    merged = (db or {}).get("prices") or {}
+    shown = 0
+    for i in sorted(ids, key=lambda i: names.get(i, "")):
+        rows = [(city, b[i]) for city, b in books.items() if i in b]
+        m = merged.get(i) or merged.get(str(i))
+        if not rows and not m:
+            continue
+        shown += 1
+        print(f"{names.get(i, '?')} #{i}")
+        for city, (p, t) in sorted(rows, key=lambda r: -(r[1][1] or 0)):
+            kind = "neutral" if (info.get(city) or {}).get("neutral") else "faction"
+            age = int((now - t) // 86400) if t else None
+            print(f"   {city} ({kind}): {coins(p)}{seen_ago(age).replace(', AH', '')}")
+        if m and isinstance(m, dict) and m.get("p"):
+            print(f"   Auctionator latest (any AH): {coins(m['p'])}{seen_ago(m.get('a')).replace(', AH', '')}")
+    if not shown:
+        print(f"No AH price for '{q}'.")
+
+
+def quest_needs(db):
+    """Lowercase item name -> ['Char: quest title', ...] for unfinished quest objectives."""
+    need = {}
+    for name, c in ((db or {}).get("chars") or {}).items():
+        for q in ((c.get("snapshot") or {}).get("quests") or []):
+            if q.get("complete"):
+                continue
+            for o in q.get("obj") or []:
+                m = re.match(r"\[ \]\s+\d+/\d+\s+(.+)$", str(o))
+                if m:
+                    need.setdefault(m.group(1).strip().lower(), []).append(f"{name}: {q.get('title')}")
+    return need
+
+
+def seen_ago(age):
+    return "" if age is None else (", AH seen today" if age == 0 else f", AH seen {age}d ago")
+
+
+NEUTRAL_CUT = 0.15  # classic: the neutral (goblin) AH keeps 15% of the sale, and deposits are higher
+
+
+def suggest_listing(p):
+    """A listing price just under p: about 3% under, rounded down to a clean coin."""
+    x = p * 0.97
+    step = 100 if x >= 10000 else (10 if x >= 500 else 1)  # silver steps over 1g, 10c over 5s
+    return max(1, int(x // step) * step)
+
+
+def flips_arb(db, min_profit, show_all):
+    """Same item, two AHs: buy where it's cheap, list just under the other AH's lowest price."""
+    books, info = ah_cities(db)
+    names, now = item_names(db), time.time()
+    best = {}  # (id, kind) -> (price, age, city), cheapest per kind
+    for city, b in books.items():
+        kind = "neutral" if (info.get(city) or {}).get("neutral") else "faction"
+        for i, (p, t) in b.items():
+            age = int((now - t) // 86400) if t else None
+            k = (i, kind)
+            if k not in best or p < best[k][0]:
+                best[k] = (p, age, city)
+    rows = []
+    for (i, kind), (p, age, city) in best.items():
+        if kind != "faction" or (i, "neutral") not in best:
+            continue
+        np, nage, ncity = best[(i, "neutral")]
+        for buy, bage, bcity, sell, sage, scity, cut in ((p, age, city, np, nage, ncity, NEUTRAL_CUT),
+                                                        (np, nage, ncity, p, age, city, AH_CUT)):
+            lst = suggest_listing(sell)
+            profit = lst * (1 - cut) - buy
+            if profit >= min_profit:
+                rows.append((profit, i, buy, bage, bcity, sell, sage, scity, lst, cut))
+    print(f"\n## Between AHs: buy where cheap, list ~3% under the other AH's lowest "
+          f"(faction cut {int(AH_CUT * 100)}%, neutral {int(NEUTRAL_CUT * 100)}%; deposits not counted)")
+    if not books:
+        print("(no per-city AH prices yet: visit each AH once after a /reload, with Auctionator)")
+        return
+    if not rows:
+        print("(nothing: an item needs a price at both a faction and a neutral AH)")
+        return
+    rows.sort(key=lambda r: -r[0])
+    for profit, i, buy, bage, bcity, sell, sage, scity, lst, cut in rows[:None if show_all else 20]:
+        stale = "  [old price: check before buying]" if max(bage or 0, sage or 0) >= 3 else ""
+        print(f"- +{coins(int(profit))} each: {names.get(i, '?')} #{i}: buy {bcity} ~{coins(buy)}"
+              f"{seen_ago(bage).replace(', AH', '')}, list in {scity} at {coins(lst)} "
+              f"(lowest there {coins(sell)}{seen_ago(sage).replace(', AH', '')}){stale}")
+    print("Lowest listings aren't sales: one overpriced listing that never sells looks like a margin. "
+          "Check how many are up before buying in bulk.")
+
+
+def cmd_flips(args):
+    """flips [--min AMOUNT] [--recipes] [--crafts] [--arb] [--all]: what to buy from vendors (or craft) and sell on the AH.
+    --arb: the same item bought at one AH (faction or neutral) and listed at the other.
+    Vendor side: recipes, limited stock, quest items your characters still need, and reagents few vendors stock.
+    Craft side: known recipes whose product sells for more than its reagents cost. --all adds unlimited stock."""
+    min_profit, recipes_only, show_all = 1, "--recipes" in args, "--all" in args
+    crafts_only = "--crafts" in args
+    if "--min" in args:
+        i = args.index("--min")
+        if i + 1 >= len(args):
+            die("--min needs an amount, e.g. --min 50s")
+        min_profit = parse_coins(args[i + 1])
+    db, _ = load_db()
+    if "--arb" in args:
+        flips_arb(db, min_profit, show_all)
+        return
+    vs = list(((db or {}).get("vendors") or {}).values())
+    book, needs = ah_book(db), quest_needs(db)
+    sellers, buy = {}, {}  # item id -> vendors that stock it; cheapest unlimited unit price
+    for v in vs:
+        for x in v.get("items") or []:
+            if not x.get("id") or not x.get("price") or x.get("altCost"):
+                continue
+            sellers.setdefault(x["id"], set()).add(v.get("npc"))
+            if x.get("limited") is None:
+                unit = x["price"] / (x.get("stack") or 1)
+                buy[x["id"]] = min(unit, buy.get(x["id"], unit))
+    print(f"# AH prices: your faction's AH where seen (per-city book), else Auctionator's last scan "
+          f"(maybe a neutral AH); less the {int(AH_CUT * 100)}% cut, deposit not counted.")
+    if not crafts_only:
+        best, unpriced = {}, {}
+        for v in vs:
+            for x in v.get("items") or []:
+                if x.get("bind") in ("BoP", "Quest") or x.get("altCost") or not x.get("price"):
+                    continue
+                if recipes_only and x.get("type") != "Recipe":
+                    continue
+                key = x.get("id") or x.get("name")
+                if x.get("limited") == 0 and not show_all:
+                    continue
+                why = []
+                if x.get("type") == "Recipe":
+                    why.append("recipe")
+                if x.get("limited") is not None:
+                    why.append(f"limited: {x['limited']} left (restocks)")
+                quest = needs.get((x.get("name") or "").lower())
+                if quest:
+                    why.append("quest item: " + "; ".join(quest))
+                n = len(sellers.get(x.get("id"), ()))
+                if not x.get("slot") and n <= 2 and x.get("type") not in ("Consumable",):
+                    why.append(f"stocked by {n} vendor(s) you've seen")
+                # Unlimited stock anyone can buy (white vendor gear, say) only "sells" for more on the AH as
+                # unsold listings: keep it only with a reason someone would pay for convenience.
+                if not why and not show_all:
+                    continue
+                cost = x["price"] / (x.get("stack") or 1)
+                ah = (book.get(x.get("id")) or (None,))[0] or x.get("ah")
+                if not ah:
+                    if x.get("type") == "Recipe" or x.get("limited") is not None or quest:
+                        unpriced.setdefault(key, (x, v))
+                    continue
+                profit = ah * (1 - AH_CUT) - cost
+                if key not in best or cost < best[key][3]:
+                    best[key] = (profit, x, v, cost, ah, why)
+        unpriced = {k: r for k, r in unpriced.items() if k not in best}  # priced at another vendor
+        rows = sorted((r for r in best.values() if r[0] >= min_profit), key=lambda r: -r[0])
+        print("\n## Buy from a vendor, sell on the AH")
+        if not rows:
+            print("(none found: AH prices are recorded when a merchant window opens, so revisit vendors after an AH scan)")
+        for profit, x, v, cost, ah, why in rows:
+            age = (book.get(x.get("id")) or (0, None))[1] if x.get("id") in book else x.get("ahAge")
+            print(f"- +{coins(int(profit))} each: {x.get('name')} #{x.get('id')}, buy {coins(int(cost))}, "
+                  f"AH ~{coins(ah)}{seen_ago(age)} [{'; '.join(why) or 'unlimited'}]  -- {vendor_where(v)} (seen {ago(v.get('t'))})")
+        if unpriced:
+            print(f"\n## No AH price yet ({len(unpriced)}): recipes, limited stock and quest items to look up")
+            todo = sorted(unpriced.values(), key=lambda r: (not needs.get((r[0].get("name") or "").lower()),
+                                                            r[0].get("type") != "Recipe", r[0].get("name") or ""))
+            for x, v in todo[:15 if not show_all else None]:
+                print(f"- {vendor_item_line(x)}  -- {vendor_where(v)}")
+            if len(todo) > 15 and not show_all:
+                print(f"- ... {len(todo) - 15} more (--all lists them)")
+    if recipes_only:
+        return
+    print("\n## Craft and sell: known recipes, reagents at the cheaper of vendor and AH price")
+    found = False
+    for cname, c in sorted(((db or {}).get("chars") or {}).items()):
+        rows, missing = [], 0
+        for prof, r in ((c.get("recipes") or {}).items() if isinstance(c.get("recipes"), dict) else []):
+            for x in r.get("list") or []:
+                if not x.get("id") or x["id"] not in book:
+                    continue
+                cost, src, ok = 0, [], True
+                for rg in x.get("reagents") or []:
+                    opts = [p for p in (buy.get(rg.get("id")), (book.get(rg.get("id")) or (None,))[0]) if p]
+                    if not opts:
+                        ok = False
+                        break
+                    unit = min(opts)
+                    cost += unit * (rg.get("count") or 1)
+                    src.append(f"{rg.get('count')}x {rg.get('name')} {'vendor' if unit == buy.get(rg.get('id')) else 'AH'}")
+                if not ok:
+                    missing += 1
+                    continue
+                made = x.get("made") or 1
+                ah, age = book[x["id"]]
+                profit = ah * made * (1 - AH_CUT) - cost
+                if profit >= min_profit:
+                    rows.append((profit, prof, x, ah, age, made, cost, src))
+        if not rows:
+            continue
+        found = True
+        rows.sort(key=lambda r: -r[0])
+        print(f"### {cname}" + (f" ({missing} recipe(s) skipped: a reagent has no price)" if missing else ""))
+        for profit, prof, x, ah, age, made, cost, src in rows[:12]:
+            mk = f" x{made}" if made > 1 else ""
+            print(f"- +{coins(int(profit))}: {x.get('name')}{mk} ({prof}, {x.get('diff')}), sells ~{coins(ah)}{seen_ago(age)}, "
+                  f"mats {coins(int(cost))}: {', '.join(src)}")
+    if not found:
+        print("(none yet: open each profession window after an AH scan, then /wl sync)")
+
+
+def cmd_trainers(args):
+    """trainers [TEXT] [--all]: trainer lists the addon has seen. TEXT filters by NPC, zone or skill name."""
+    show_all = "--all" in args
+    text = " ".join(a for a in args if not a.startswith("--")).lower()
+    db, _ = load_db()
+    ts = list(((db or {}).get("trainers") or {}).values())
+    if not ts:
+        die("no trainers recorded yet: open a trainer window in game, then /wl sync")
+    ts.sort(key=lambda t: (t.get("zone") or "", t.get("npc") or ""))
+    if not text:
+        print(f"# {len(ts)} trainer(s) seen. Use: trainers NAME-OR-ZONE for the list (--all includes known skills)")
+        for t in ts:
+            n = {}
+            for e in t.get("list") or []:
+                n[e.get("state")] = n.get(e.get("state"), 0) + 1
+            counts = ", ".join(f"{v} {k}" for k, v in sorted(n.items()))
+            print(f"- {vendor_where(t)}: {counts} (seen {ago(t.get('t'))}, by {t.get('by')} at level {t.get('level')})")
+        return
+    by_npc = [t for t in ts if text in " ".join(str(t.get(k) or "") for k in ("npc", "zone", "subzone")).lower()]
+    if by_npc:
+        for t in by_npc:
+            print(f"## {vendor_where(t)}  (seen {ago(t.get('t'))}, by {t.get('by')} at level {t.get('level')})")
+            group = None
+            for e in t.get("list") or []:
+                if e.get("state") == "known" and not show_all:
+                    continue
+                if e.get("group") != group:
+                    group = e.get("group")
+                    if group:
+                        print(f"  {group}:")
+                print("  - " + trainer_line(e))
+            print()
+        return
+    hits = [(e, t) for t in ts for e in (t.get("list") or []) if text in (e.get("name") or "").lower()]
+    if not hits:
+        die(f"no trainer or skill matches '{text}'")
+    for e, t in hits:
+        print(f"- {trainer_line(e)}  -- {vendor_where(t)}")
+
+
+def trainer_line(e):
+    bits = [e.get("state") or "?"]
+    if e.get("cost"):
+        bits.append(coins(e["cost"]))
+    if e.get("level"):
+        bits.append(f"level {e['level']}")
+    if e.get("skill"):
+        bits.append(f"needs {e['skill']} {e.get('skillRank') or ''}".rstrip())
+    rank = f" ({e['rank']})" if e.get("rank") else ""
+    return f"{e.get('name')}{rank}: {', '.join(bits)}"
+
+
 COMMANDS = {"changes": cmd_changes, "status": cmd_status, "chars": cmd_chars, "done": cmd_done, "goal": cmd_goal, "show": cmd_show,
             "clear": cmd_clear, "render": lambda a: print(f"Inbox.lua: {render_inbox()} goal(s)"),
             "check": cmd_check, "setup": cmd_setup, "install": cmd_setup, "loot": cmd_loot, "chat": cmd_chat,
-            "combat": cmd_combat, "verdict": cmd_verdict, "brief": cmd_brief, "guild": cmd_guild, "talents": cmd_talents,
+            "combat": cmd_combat, "verdict": cmd_verdict, "brief": cmd_brief, "guild": cmd_guild, "talents": cmd_talents, "vendors": cmd_vendors, "flips": cmd_flips, "ah": cmd_ah, "trainers": cmd_trainers, "nodes": cmd_nodes,
             "prompt": lambda a: print(coach_prompt(), end="")}
 
 if __name__ == "__main__":

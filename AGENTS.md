@@ -28,16 +28,21 @@ in game like a quest in the objective tracker. You are a coach, not a bot.
 
 | Command | Use |
 |---|---|
-| `status [CHAR] [--full]` | Start here. Level, location, goal progress, player notes (NEW = since your last goal), journal, quest log, gear. `--full` adds bags and all skills. |
-| `changes [CHAR] [--since 3h\|--prev] [--keep]` | What changed between syncs: items gained and gone (bags + bank), money, XP, gear swaps, skills, quests accepted or turned in, plus live chat-log loot since. By default it compares with the last time you asked. Use it when the player asks "what changed". |
-| `loot [CHAR] [--all]` | Recent drops with ilvl, slot and stats next to the equipped item in that slot, unequipped gear in bags, and live chat-log loot since the snapshot. |
+| `status [CHAR] [--full]` | Start here. Level, location, goal progress, player notes (NEW = since your last goal), journal, quest log, gear. `--full` adds bags, bank, mailbox (as of the last time each was opened) and all skills. |
+| `changes [CHAR] [--since 3h\|--prev] [--keep]` | What changed between syncs: items gained and gone (bags + bank + mailbox), money, XP, gear swaps, skills, quests accepted or turned in, plus live chat-log loot since. By default it compares with the last time you asked. Use it when the player asks "what changed". |
+| `loot [CHAR] [--all]` | Recent drops with ilvl, slot, stats and effects (Equip, Use and Chance on hit lines, shield Block; read them, a proc can beat raw stats) next to the equipped item in that slot, unequipped gear in bags, and live chat-log loot since the snapshot. |
 | `combat [MIN] [CHAR]` | Killing blows, damage taken, and deaths with the last hits before each. |
 | `chat [N] [--grep RE]` | Tail of the chat log. |
 | `talents [CHAR]` | Every talent in each tree: rank, row, and tooltip text. Read it before giving build advice. |
 | `guild [CHAR] [--online] [--levels LO-HI] [--grep TEXT]` | Guild roster (recorded on login and sync): level, class, rank, zone or days since last seen, and public notes (often professions). For planning group runs. |
+| `vendors [TEXT] [--item TEXT]` | Vendors seen by any character (recorded when a merchant window opens): NPC, zone, map coordinates, and stock with prices, limited counts, and red (unusable or unlearnable) items. `TEXT` filters by NPC or zone and prints the stock; `--item` finds who sells an item. Vendor coordinates are safe for waypoints. |
+| `flips [--min 50s] [--recipes\|--crafts\|--arb] [--all]` | Money from convenience. Vendor side: recipes, limited stock, quest items any character still needs, and reagents few seen vendors stock, priced against the AH after the 5% cut (unlimited gear is left out: its AH price is listings that don't sell; `--all` adds it). Craft side: each character's known recipes whose product sells for more than its reagents (cheaper of vendor and AH), skill-up color shown. Prices come from Auctionator via the addon's price book (filled when bags, vendors and profession windows are read), maybe from the neutral AH. `--arb`: the same item bought at one AH and listed ~3% under the other's lowest (neutral cut 15%, faction 5%); lowest listings aren't sales, so check volume. |
+| `ah [TEXT\|ID]` | AH prices by city. Auctionator keeps one price per item, so a neutral AH visit overwrites the faction AH's; the addon files what changed while each AH window was open under that city, and calls it neutral when the auctioneer has no faction (goblins) or the town is Booty Bay, Gadgetzan or Everlook. No argument lists the AHs seen; `TEXT` shows each city's price for matching items. Every AH price `wl.py` shows (status, loot, vendors, flips) and the addon records is the faction AH's where one was seen. |
+| `trainers [TEXT] [--all]` | Class and profession trainers seen (recorded when the trainer window opens): location, and each skill or recipe with state (available, unavailable, known), cost, level and skill requirement, as seen by the character who looked. `TEXT` matches an NPC or zone (prints the list), or a skill name (finds who teaches it). The list follows the window's filters. |
+| `nodes [TEXT] [--herb\|--mining]` | Ore and herb spots the player has gathered (recorded when a Mining or Herb Gathering cast succeeds): node type, zone, map coordinates, times gathered. `TEXT` filters by zone or node name and lists coordinates. Use it to plan gathering routes; coordinates are safe for waypoints. Minimap tracking blips can't be recorded. |
 | `done ID...` | Whether quests are turned in, in the log, or neither. |
-| `goal CHAR FILE` or `-` for stdin | Set a new goal. Validates, archives the old one to `goals/history/`, rewrites `Inbox.lua`. `--keep-id` revises in place and keeps progress; use it only when step order is unchanged or steps are appended. |
-| `show CHAR` / `clear CHAR` | Print or remove the goal. |
+| `goal CHAR FILE` or `-` for stdin | Set a new goal. Validates, archives the old one to `goals/history/`, rewrites `Inbox.lua`. `--keep-id` revises in place and keeps progress; use it only when step order is unchanged or steps are appended. `--slot craft` sets the goal in another slot (default `quest`); see Goal slots. `--clip` also copies it to the clipboard so the player can load it with `/wl paste` without a reload (manual ticks start fresh). |
+| `show CHAR` / `clear CHAR` | Print or remove a goal (`--slot NAME` for a slot other than `quest`). |
 | `verdict CHAR ITEMID "text"` | One line (90 chars max) shown in that item's tooltip in game. Start with `Upgrade:`, `Equip:`, `Keep:`, `Sell:`, `Vendor:` or `Skip:`; the color follows the first word. `--clear` removes it. Items `loot` marks tradeable (Bind on Equip greens and blues especially) get `Sell:` and a pointer to the Auction House; `Vendor:` is for soulbound items and junk. With Auctionator installed, items carry `AH ~price` (and how many days ago it was seen): suggest a listing price, and treat old prices as rough. |
 
 ## Goal JSON
@@ -71,6 +76,14 @@ in game like a quest in the objective tracker. You are a coach, not a bot.
 - Steps without `check` are ticked by the player clicking them. A player can also untick an auto
   step, and auto-checking then stays off for that step.
 - `verdicts` is optional; it's the same as running `verdict` for each item.
+
+## Goal slots
+
+A character can hold a goal per slot, usually `quest` (out in the world) and `craft` (professions,
+in town). One shows at a time, each keeps its own progress, and `status` shows the one on show
+plus the others. The player switches with the tracker's mode link or `/wl mode`; auto mode
+(`/wl automode`, on by default) shows `quest` on entering combat and `craft` on starting to rest
+(an inn or a capital city) or opening a crafting profession window (not First Aid or Cooking). Put a profession plan in `craft` rather than replacing the quest goal.
 
 ## Rules for coaching
 
