@@ -23,7 +23,9 @@
   python tools/wl.py ah [TEXT|ID]          AH prices by city (faction vs. neutral); no argument lists the AHs seen
   python tools/wl.py trainers [TEXT] [--all]            trainers seen: where, and what they teach at what cost and level
   python tools/wl.py nodes [TEXT] [--herb|--mining]      ore and herb spots gathered (when a gather cast succeeds), by zone
-  python tools/wl.py talents [CHAR]                    every talent: rank, row, tooltip text
+  python tools/wl.py quests [TEXT|ID...]                 quest givers and turn-ins seen (any character): NPC, map, coordinates
+  python tools/wl.py runs [CHAR] [TEXT] [--all]         dungeon runs: when, how long, group, boss kills, wipes, deaths
+  python tools/wl.py talents [CHAR]                 every talent: rank, row, tooltip text
   python tools/wl.py verdict CHAR ITEMID "text"|--clear  the AI's one-line verdict, shown in that item's tooltip
   python tools/wl.py render                             rebuild Inbox.lua from goals/ and verdicts/
   python tools/wl.py check                              syntax-check the addon's Lua (needs: pip install lupa)
@@ -528,6 +530,59 @@ def record_history(db):
         pass
 
 
+def stale_verdicts(key, c, names=None):
+    """Verdicts that no longer fit, as (item id, gone?, line): the item is gone, or an Upgrade/Equip one
+    is now worn, or a Sell/Vendor/Skip one is."""
+    path = VERDICTS / f"{key}.json"
+    mine = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    pasted = c.get("verdicts") if isinstance(c.get("verdicts"), dict) else {}
+    allv = {str(k): v for k, v in pasted.items()}
+    allv.update({str(k): v for k, v in mine.items()})
+    if not allv:
+        return []
+    inv = inv_record(c)
+    worn = {str(e.get("id")): e.get("name") for e in inv["equipment"].values() if e.get("id")}
+    held = {}
+    for part in ("bags", "bank", "mail"):
+        for k, x in (inv.get(part) or {}).items():
+            held.setdefault(k, x.get("name"))
+    out = []
+    for k, v in sorted(allv.items()):
+        word = (str(v).split(":", 1)[0] or "").strip().lower()
+        name = worn.get(k) or held.get(k) or (names or {}).get(int(k))
+        label = f"{name} (#{k})" if name else f"#{k}"
+        if k in worn and word in ("upgrade", "equip"):
+            out.append((k, False, f"- {label} is equipped now; \"{v}\" is done: clear it or make it Keep:"))
+        elif k in worn and word in ("sell", "vendor", "skip"):
+            out.append((k, False, f"- {label} is equipped, but the verdict says \"{v}\""))
+        elif k not in worn and k not in held:
+            where = "bags, gear, bank or mail" if inv.get("bank") is not None else "bags, gear or mail (bank not seen)"
+            out.append((k, inv.get("bank") is not None, f"- {label}: not in {where}; \"{v}\""))
+    return out
+
+
+def stale_goal(goal, st, c):
+    """Signs the goal no longer fits where the player is: levels gained and zones entered since it was written."""
+    since = goal.get("updated") or 0
+    if not since or st.get("completed"):
+        return []
+    j = [e for e in c.get("journal") or [] if (e.get("t") or 0) >= since]
+    levels = [e for e in j if str(e.get("e", "")).startswith("Reached level")]
+    zones = []
+    for e in j:
+        z = str(e.get("e", ""))
+        if z.startswith("Entered ") and not z.startswith("Entered dungeon:") and z[8:] not in zones:
+            zones.append(z[8:])
+    out = []
+    if len(levels) >= 2:
+        out.append(f"{len(levels)} levels gained since it was written")
+    if len(zones) >= 3:
+        out.append("zones entered since: " + ", ".join(zones[-6:]))
+    if time.time() - since > 3 * 86400:
+        out.append(f"written {ago(since)}")
+    return out
+
+
 def fmt_steps(goal, st):
     done = st.get("done") or {}
     if isinstance(done, list):
@@ -592,6 +647,9 @@ def cmd_status(args):
             w(line)
         if synced and st.get("completed"):
             w(f"  GOAL COMPLETE {ago(st['completed'])}")
+        signs = stale_goal(goal, st if synced else {}, c)
+        if signs:
+            w("  !! Goal may be stale (" + "; ".join(signs) + "). Check it still fits, and rewrite it around where they are now.")
     else:
         w("## No current goal")
     for other in sorted(goals):
@@ -620,13 +678,27 @@ def cmd_status(args):
         for e in j[-25:]:
             w(f"- {ago(e.get('t'))} [L{e.get('lvl')} {e.get('zone', '')}] {e.get('e')}")
 
+    sv = stale_verdicts(key, c, item_names(db))
+    if sv:
+        gone = sum(1 for _, g, _ in sv if g)
+        w(f"\n## Item verdicts to recheck ({len(sv)}: clear one with wl.py verdict {key} ID --clear"
+          + (f"; wl.py verdict {key} --prune clears the {gone} for items no longer held" if gone else "") + ")")
+        for _, _, line in sv[:8]:
+            w(line)
+        if len(sv) > 8:
+            w(f"- ... and {len(sv) - 8} more")
+
     qs = s.get("quests") or []
     w(f"\n## Quest log ({len(qs)})")
+    qdb = quest_db(db)
     for q in qs:
         flag = " COMPLETE" if q.get("complete") else (" FAILED" if q.get("failed") else "")
         w(f"- [{q.get('level')}] {q.get('title')} (#{q.get('id')}){flag}")
         for o in q.get("obj") or []:
             w(f"    {o}")
+        ender = (qdb.get(q.get("id")) or {}).get("ender")
+        if ender:
+            w(f"    turn in: {quest_npc_where(ender)} (seen by {ender.get('by')})")
 
     sk = s.get("skills") or []
     prof = [x for x in sk if x.get("cat") in ("Professions", "Secondary Skills")]
@@ -731,10 +803,121 @@ def cmd_done(args):
     s = (db["chars"].get(key) or {}).get("snapshot") or {}
     comp = set(s.get("completedQuests") or [])
     inlog = {q.get("id"): q.get("title") for q in s.get("quests") or []}
+    qdb = quest_db(db)
     for a in args:
         qid = int(a)
         state = "turned in" if qid in comp else (f"in quest log ({inlog[qid]})" if qid in inlog else "not done, not in log")
         print(f"{qid}: {state}")
+        for role, label in (("giver", "from"), ("ender", "turn in")):
+            r = (qdb.get(qid) or {}).get(role)
+            if r:
+                print(f"    {label}: {quest_npc_where(r)}")
+
+
+def quest_db(db):
+    """Quest givers and turn-ins recorded by the addon, keyed by int quest ID."""
+    q = (db or {}).get("quests") or {}
+    if isinstance(q, list):
+        q = dict(enumerate(q, 1))
+    return {int(k): v for k, v in q.items() if isinstance(v, dict)}
+
+
+def quest_npc_where(r):
+    who = r.get("npc") or "(no NPC: an item, a shared quest or an area)"
+    if r.get("object"):
+        who += " (object)"
+    nid = f" npc {r['npcId']}" if r.get("npcId") and not r.get("object") else ""
+    sub = f" > {r['sub']}" if r.get("sub") and r.get("sub") != r.get("zone") else ""
+    m = f" [map {r['map']}]" if r.get("map") else ""
+    pos = f" @ {r['x']}, {r['y']}" if r.get("x") is not None else ""
+    return f"{who}{nid}, {r.get('zone') or '?'}{sub}{m}{pos}"
+
+
+def fmt_run(r, open_=False):
+    end = r.get("left") or (None if open_ else r.get("last"))
+    dur = f", {int((end - r['t']) // 60)} min" if end and r.get("t") and end >= r["t"] else ""
+    diff = f" ({r['difficulty']})" if r.get("difficulty") and r.get("difficulty") not in ("Normal", "") else ""
+    head = f"- {r.get('name')}{diff}: {ago(r.get('t'))}, level {r.get('level')}{dur}" + (" (IN PROGRESS)" if open_ and not r.get("left") else "")
+    bosses = r.get("bosses") or []
+    kills = [b.get("name") for b in bosses if b.get("kill")]
+    wipes = [b.get("name") for b in bosses if not b.get("kill")]
+    bits = []
+    bits.append(f"bosses killed: {', '.join(kills)}" if kills else "no boss kills recorded")
+    if wipes:
+        bits.append(f"wipes: {', '.join(wipes)}")
+    bits.append(f"deaths {r.get('deaths') or 0}")
+    group = r.get("group") or []
+    who = ", ".join(f"{m.get('name')} ({m.get('level')} {str(m.get('class') or '').title()})".replace(" )", ")") for m in group)
+    return [head, "    " + "; ".join(bits), "    group: " + (who or "solo")]
+
+
+def cmd_runs(args):
+    """runs [CHAR] [--all] [TEXT]: dungeon and raid runs: when, how long, group, boss kills, wipes and deaths."""
+    show_all = "--all" in args
+    args = [a for a in args if not a.startswith("--")]
+    db, _ = load_db()
+    chars = (db or {}).get("chars") or {}
+    key, text = None, ""
+    if args:
+        low = args[0].lower()
+        hit = [k for k in chars if k.lower() == low or k.lower().split("-")[0] == low]
+        if len(hit) == 1:
+            key, text = hit[0], " ".join(args[1:]).lower()
+        else:
+            text = " ".join(args).lower()
+    keys = [key] if key else [k for k, c in chars.items() if isinstance(c, dict) and (c.get("runs") or c.get("run"))]
+    if not keys:
+        die("no dungeon runs recorded yet: enter a dungeon in game, then /wl sync")
+    print("# Dungeon runs. Boss kills come from the game's encounter events; a boss the client sends none for"
+          " won't show (wl.py combat has every kill for recent runs).")
+    for k in keys:
+        c = chars.get(k) or {}
+        runs = list(c.get("runs") or [])
+        if c.get("run"):
+            runs.append(dict(c["run"], _open=True))
+        runs = [r for r in runs if not text or text in str(r.get("name") or "").lower()]
+        if not runs:
+            continue
+        names = {}
+        for r in runs:
+            names[r.get("name")] = names.get(r.get("name"), 0) + 1
+        print(f"\n## {k}: {len(runs)} run(s) in {len(names)} instance(s): "
+              + ", ".join(f"{n} x{x}" if x > 1 else str(n) for n, x in sorted(names.items(), key=lambda e: str(e[0]))))
+        for r in (runs if show_all or text else runs[-10:])[::-1]:
+            for line in fmt_run(r, r.get("_open")):
+                print(line)
+        if not (show_all or text) and len(runs) > 10:
+            print(f"(last 10 shown; --all for all {len(runs)})")
+
+
+def cmd_quests(args):
+    """quests [TEXT|ID...]: where quests were picked up and handed in, on any character."""
+    db, _ = load_db()
+    qdb = quest_db(db)
+    if not qdb:
+        die("no quest givers recorded yet: accept or turn in a quest in game, then /wl sync")
+    ids = {int(a) for a in args if a.isdigit()}
+    text = " ".join(a for a in args if not a.isdigit()).lower()
+
+    def hay(qid, q):
+        parts = [str(qid), q.get("name") or ""]
+        for role in ("giver", "ender"):
+            r = q.get(role) or {}
+            parts += [r.get("npc") or "", r.get("zone") or "", r.get("sub") or ""]
+        return " ".join(parts).lower()
+
+    shown = [(qid, q) for qid, q in qdb.items() if (not ids or qid in ids) and (not text or text in hay(qid, q))]
+    if not shown:
+        die("no recorded quest matches")
+    shown.sort(key=lambda e: ((e[1].get("giver") or e[1].get("ender") or {}).get("zone") or "", e[1].get("name") or ""))
+    print(f"# {len(shown)} of {len(qdb)} quest(s) with a giver or turn-in seen in game."
+          " Coordinates are where the player stood at the NPC: safe for waypoints.")
+    for qid, q in shown:
+        print(f"- {q.get('name') or 'quest'} (#{qid})")
+        for role, label in (("giver", "from"), ("ender", "turn in")):
+            r = q.get(role)
+            if r:
+                print(f"    {label}: {quest_npc_where(r)}  ({ago(r.get('t'))}, {r.get('by')})")
 
 
 # ---------------------------------------------------------------- loot and logs
@@ -1075,6 +1258,20 @@ def cmd_verdict(args):
     key = resolve_char(args[0], db, allow_new=True)
     path = VERDICTS / f"{key}.json"
     data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    if args[1] == "--prune":
+        c = (db or {}).get("chars", {}).get(key) or {}
+        if (c.get("bank") or {}).get("items") is None:
+            die("the bank hasn't been seen yet, so items there can't be ruled out: open the bank in game, /wl sync")
+        gone = [k for k, g, _ in stale_verdicts(key, c, item_names(db)) if g and k in data]
+        for k in gone:
+            print(f"cleared #{k}: {data.pop(k)}")
+        if gone:  # keep the file's time: in game the newest verdict source wins, and pruning isn't a new verdict
+            st = path.stat()
+            path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+            os.utime(path, (st.st_atime, st.st_mtime))
+            render_inbox()
+        print(f"{key}: {len(gone)} verdict(s) for items no longer held cleared, {len(data)} left. /wl sync to update tooltips.")
+        return
     item = str(int(args[1]))
     if len(args) > 2 and args[2] == "--clear":
         data.pop(item, None)
@@ -1930,7 +2127,7 @@ def trainer_line(e):
 COMMANDS = {"changes": cmd_changes, "status": cmd_status, "chars": cmd_chars, "done": cmd_done, "goal": cmd_goal, "show": cmd_show,
             "clear": cmd_clear, "render": lambda a: print(f"Inbox.lua: {render_inbox()} goal(s)"),
             "check": cmd_check, "setup": cmd_setup, "install": cmd_setup, "loot": cmd_loot, "chat": cmd_chat,
-            "combat": cmd_combat, "verdict": cmd_verdict, "brief": cmd_brief, "guild": cmd_guild, "talents": cmd_talents, "vendors": cmd_vendors, "flips": cmd_flips, "ah": cmd_ah, "trainers": cmd_trainers, "nodes": cmd_nodes,
+            "combat": cmd_combat, "verdict": cmd_verdict, "brief": cmd_brief, "guild": cmd_guild, "talents": cmd_talents, "vendors": cmd_vendors, "flips": cmd_flips, "ah": cmd_ah, "trainers": cmd_trainers, "nodes": cmd_nodes, "quests": cmd_quests, "runs": cmd_runs,
             "prompt": lambda a: print(coach_prompt(), end="")}
 
 if __name__ == "__main__":

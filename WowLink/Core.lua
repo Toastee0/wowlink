@@ -1081,6 +1081,147 @@ function WL:GatherDone(unit, a2)
 		sub = GetSubZoneText and GetSubZoneText() ~= "" and GetSubZoneText() or nil }
 end
 
+-- Quest givers and turn-ins: who the player talked to, and where they stood, when a quest was
+-- accepted or handed in. Account-wide, keyed by quest ID, so a goal can point at the right NPC
+-- with coordinates seen in game. The quest window's NPC is remembered while the window is open,
+-- because the "npc" unit can be gone by the time QUEST_ACCEPTED or QUEST_TURNED_IN fires. Read only.
+local QUEST_NPC_TTL = 60
+
+-- "Creature-0-server-instance-zone-npcID-spawn" -> npcID, "Creature"
+local function NpcID(guid)
+	if type(guid) ~= "string" then return nil end
+	local kind, id = guid:match("^(%a+)%-%d+%-%d+%-%d+%-%d+%-(%d+)%-")
+	return tonumber(id), kind
+end
+
+local function Coord(v) return v and math.floor(v * 1000 + 0.5) / 10 end
+
+-- Who the quest window belongs to now, or nil. Quests from items or shared by a party member
+-- have no NPC (the unit is the player or another player).
+local function ReadQuestNPC()
+	local name = UnitName and UnitName("npc")
+	if not name then return nil end
+	local id, kind = NpcID(UnitGUID and UnitGUID("npc"))
+	if kind ~= "Creature" and kind ~= "GameObject" and kind ~= "Vehicle" then return nil end
+	local mapID, x, y = PlayerMap()
+	return { npc = name, npcId = id, object = kind == "GameObject" or nil, map = mapID, x = Coord(x), y = Coord(y),
+		zone = GetZoneText and GetZoneText() or nil,
+		sub = GetSubZoneText and GetSubZoneText() ~= "" and GetSubZoneText() or nil, t = time() }
+end
+
+function WL:SeeQuestNPC()
+	local n = ReadQuestNPC()
+	if n then self.questNPC = n end
+end
+
+function WL:RecordQuestNPC(id, role)
+	id = tonumber(id)
+	if not id or not WowLinkDB then return end
+	local n = ReadQuestNPC()
+	local seen = self.questNPC
+	self.questNPC = nil -- one use: each quest window records its NPC again, an item's quest has none
+	if not n and seen and time() - (seen.t or 0) <= QUEST_NPC_TTL then n = seen end
+	if not n then
+		-- no NPC (an item, a shared quest, an area): keep where it happened, without a name
+		local mapID, x, y = PlayerMap()
+		n = { map = mapID, x = Coord(x), y = Coord(y), zone = GetZoneText and GetZoneText() or nil,
+			sub = GetSubZoneText and GetSubZoneText() ~= "" and GetSubZoneText() or nil, noNpc = true }
+	end
+	local rec = {}
+	for k, v in pairs(n) do rec[k] = v end
+	rec.t, rec.by = time(), self.key
+	WowLinkDB.quests = WowLinkDB.quests or {}
+	local q = WowLinkDB.quests[id] or {}
+	local title = QuestTitle(id)
+	if title and not title:find("^quest %d+$") then q.name = title end
+	q[role] = rec
+	WowLinkDB.quests[id] = q
+end
+
+-- Dungeon and raid runs: when the player enters and leaves an instance, who was in the group,
+-- boss kills and wipes (ENCOUNTER_END, where the client sends it) and deaths. Per character.
+-- Leaving and coming back within RUN_RESUME seconds (a corpse run, a reload) continues the run.
+local RUN_RESUME, RUNS_MAX = 1800, 60
+
+local function GroupMembers()
+	local out = {}
+	local raid = IsInRaid and IsInRaid()
+	local n = (GetNumGroupMembers and GetNumGroupMembers()) or (GetNumPartyMembers and GetNumPartyMembers()) or 0
+	if n == 0 then return out end
+	local prefix, count = "party", math.min(n, 4)
+	if raid then prefix, count = "raid", n end
+	for i = 1, count do
+		local u = prefix .. i
+		local name = UnitName and UnitName(u)
+		if name and name ~= (UnitName("player")) then
+			local class
+			if UnitClass then class = select(2, UnitClass(u)) end
+			out[#out + 1] = { name = name, level = UnitLevel and UnitLevel(u) or nil, class = class }
+		end
+	end
+	return out
+end
+
+local function MergeGroup(run)
+	run.group = run.group or {}
+	local have = {}
+	for _, m in ipairs(run.group) do have[m.name] = m end
+	for _, m in ipairs(GroupMembers()) do
+		if have[m.name] then
+			have[m.name].level = m.level or have[m.name].level
+		else
+			run.group[#run.group + 1] = m
+		end
+	end
+end
+
+function WL:CloseRun()
+	local c = self.char
+	local run = c and c.run
+	if not run then return end
+	c.run = nil
+	c.runs = c.runs or {}
+	table.insert(c.runs, run)
+	while #c.runs > RUNS_MAX do table.remove(c.runs, 1) end
+end
+
+function WL:CheckInstance()
+	local c = self.char
+	if not c then return end
+	local inside, kind = false, nil
+	if IsInInstance then inside, kind = IsInInstance() end
+	local run = c.run
+	if not inside or (kind ~= "party" and kind ~= "raid") then
+		if run and not run.left then run.left = time() end
+		if run and time() - run.left > RUN_RESUME then self:CloseRun() end
+		return
+	end
+	local name, _, diffID, diffName, maxPlayers, _, _, instID
+	if GetInstanceInfo then name, _, diffID, diffName, maxPlayers, _, _, instID = GetInstanceInfo() end
+	name = name or (GetRealZoneText and GetRealZoneText()) or GetZoneText()
+	if run and run.name == name and time() - (run.left or run.last or run.t) <= RUN_RESUME then
+		run.left, run.last = nil, time() -- back in (or a reload): same run
+		MergeGroup(run)
+		return
+	end
+	if run then self:CloseRun() end
+	run = { name = name, kind = kind, difficulty = diffName ~= "" and diffName or nil, size = maxPlayers,
+		instance = instID, t = time(), level = UnitLevel("player"), bosses = {}, deaths = 0 }
+	MergeGroup(run)
+	c.run = run
+	self:Log("Entered dungeon: " .. tostring(name))
+end
+
+function WL:EncounterEnd(id, name, _, _, success)
+	local run = self.char and self.char.run
+	if not run or run.left then return end
+	run.bosses = run.bosses or {}
+	run.bosses[#run.bosses + 1] = { id = id, name = name, t = time(), kill = success == 1 or success == true or nil }
+	run.last = time()
+	MergeGroup(run)
+	if success == 1 or success == true then self:Log("Killed " .. tostring(name)) end
+end
+
 -- Trainer lists (class and profession trainers), recorded when the trainer window opens.
 -- What's available depends on the character, so each record notes who looked. The list
 -- follows the window's filters (available / unavailable / already known).
@@ -1588,10 +1729,21 @@ for _, e in ipairs({ "ADDON_LOADED", "PLAYER_LOGIN", "PLAYER_LOGOUT", "QUEST_LOG
 	"TRAINER_SHOW", "TRAINER_UPDATE", "TRAINER_CLOSED", "CHAT_MSG_SKILL", "UNIT_SPELLCAST_SENT", "UNIT_SPELLCAST_SUCCEEDED",
 	"AUCTION_HOUSE_SHOW", "AUCTION_HOUSE_CLOSED", "REPLICATE_ITEM_LIST_UPDATE", "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED",
 	"AUCTION_HOUSE_BROWSE_RESULTS_ADDED", "COMMODITY_SEARCH_RESULTS_UPDATED", "ITEM_SEARCH_RESULTS_UPDATED",
-	"AUCTION_ITEM_LIST_UPDATE" }) do Reg(e) end
+	"AUCTION_ITEM_LIST_UPDATE", "QUEST_DETAIL", "QUEST_PROGRESS", "QUEST_COMPLETE", "QUEST_GREETING",
+	"GOSSIP_SHOW", "PLAYER_ENTERING_WORLD", "ENCOUNTER_END" }) do Reg(e) end
 
-ev:SetScript("OnEvent", function(_, event, a1, a2, a3, a4)
-	if event == "UNIT_SPELLCAST_SENT" then
+ev:SetScript("OnEvent", function(_, event, a1, a2, a3, a4, a5)
+	if event == "PLAYER_ENTERING_WORLD" then
+		pcall(WL.CheckInstance, WL)
+		return
+	elseif event == "ENCOUNTER_END" then
+		pcall(WL.EncounterEnd, WL, a1, a2, a3, a4, a5)
+		return
+	elseif event == "QUEST_DETAIL" or event == "QUEST_PROGRESS" or event == "QUEST_COMPLETE"
+		or event == "QUEST_GREETING" or event == "GOSSIP_SHOW" then
+		pcall(WL.SeeQuestNPC, WL)
+		return
+	elseif event == "UNIT_SPELLCAST_SENT" then
 		if a1 == "player" then pcall(WL.GatherSent, WL, a1, a2, a3, a4) end
 		return
 	elseif event == "UNIT_SPELLCAST_SUCCEEDED" then
@@ -1657,6 +1809,8 @@ ev:SetScript("OnEvent", function(_, event, a1, a2, a3, a4)
 	end
 	if not WL.char then return end
 	if event == "PLAYER_LOGOUT" then
+		local run = WL.char and WL.char.run
+		if run and not run.left then run.last = time() end -- a reload continues the run; a next-day login doesn't
 		pcall(WL.Snapshot, WL)
 		return
 	elseif event == "TAXIMAP_OPENED" then
@@ -1733,14 +1887,21 @@ ev:SetScript("OnEvent", function(_, event, a1, a2, a3, a4)
 		WL:Log("Reached level " .. tostring(a1))
 	elseif event == "QUEST_TURNED_IN" then
 		WL:Log(("Turned in: %s (#%s)"):format(QuestTitle(a1), tostring(a1)))
+		pcall(WL.RecordQuestNPC, WL, a1, "ender")
 	elseif event == "QUEST_ACCEPTED" then
 		local id = a2 or a1 -- classic: (logIndex, questID); modern: (questID)
-		if id then WL:Log(("Accepted: %s (#%s)"):format(QuestTitle(id), tostring(id))) end
+		if id then
+			WL:Log(("Accepted: %s (#%s)"):format(QuestTitle(id), tostring(id)))
+			pcall(WL.RecordQuestNPC, WL, id, "giver")
+		end
 	elseif event == "PLAYER_DEAD" then
 		WL:Log("Died in " .. (GetSubZoneText() ~= "" and (GetSubZoneText() .. ", ") or "") .. GetZoneText())
+		local run = WL.char and WL.char.run
+		if run and not run.left then run.deaths = (run.deaths or 0) + 1 end
 	elseif event == "ZONE_CHANGED_NEW_AREA" then
 		local z = GetZoneText()
 		if z and z ~= "" and z ~= WL.lastZone then WL.lastZone = z; WL:Log("Entered " .. z) end
+		pcall(WL.CheckInstance, WL)
 	elseif event == "BAG_UPDATE_DELAYED" and WL.bankOpen then
 		WL:SaveBank() -- items moved between bags and bank bags
 	end

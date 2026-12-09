@@ -549,6 +549,54 @@ def main():
     iron = nd["1436:Iron Deposit"]
     assert iron and iron.kind == "mining" and len(iron.spots) == 1 and iron.spots[1].n == 2 and iron.spots[1].x == 56.1, iron
     assert nd["1436:Peacebloom"].kind == "herb" and "1436:Bandit" not in list(nd.keys())
+    # quest givers and turn-ins: the quest window's NPC, remembered for when the event fires after it closes
+    lua.execute("""
+      UnitName = function(u) if u == "npc" then return "Gryan Stoutmantle" end return "Testchar" end
+      UnitGUID = function(u) if u == "npc" then return "Creature-0-4372-0-12-234-0000ABCDEF" end end
+    """)
+    g.FIRE("QUEST_DETAIL")
+    lua.execute('UnitName = function(u) if u ~= "npc" then return "Testchar" end end; UnitGUID = function() end')
+    g.FIRE("QUEST_ACCEPTED", 7, 65)  # classic args, window already closed
+    g.FIRE("QUEST_ACCEPTED", 88)     # no NPC (an item or a shared quest)
+    lua.execute("""
+      UnitName = function(u) if u == "npc" then return "Gryan Stoutmantle" end return "Testchar" end
+      UnitGUID = function(u) if u == "npc" then return "Creature-0-4372-0-12-234-0000ABCDEF" end end
+    """)
+    g.FIRE("QUEST_TURNED_IN", 12, 450, 0)
+    qd = g.WowLinkDB.quests
+    assert qd[65].giver.npc == "Gryan Stoutmantle" and qd[65].giver.npcId == 234 and qd[65].giver.x == 56.1, qd[65].giver
+    assert qd[88].giver.noNpc and qd[88].giver.npc is None
+    assert qd[12].ender.npc == "Gryan Stoutmantle" and qd[12].name == "Quest 12"
+    lua.execute('UnitGUID = nil; UnitName = function(u) if u == "npc" then return "Harruk" end return "Testchar" end')
+    # dungeon runs: entering, the group, boss kills and wipes, deaths; a corpse run continues the run
+    lua.execute("""
+      local realUnitName = UnitName
+      IsInInstance = function() return true, "party" end
+      GetInstanceInfo = function() return "The Deadmines", "party", 1, "Normal", 5, 0, false, 36 end
+      GetNumGroupMembers = function() return 2 end
+      UnitName = function(u) if u == "party1" then return "Sakkra" end return realUnitName(u) end
+    """)
+    g.FIRE("ZONE_CHANGED_NEW_AREA")
+    g.FIRE("ENCOUNTER_END", 2741, "Rhahk'Zor", 1, 5, 1)
+    g.FIRE("ENCOUNTER_END", 2746, "Captain Greenskin", 1, 5, 0)
+    g.FIRE("PLAYER_DEAD")
+    lua.execute("IsInInstance = function() return false end")
+    g.FIRE("ZONE_CHANGED_NEW_AREA")  # released, running back
+    c1 = g.WowLink.char
+    assert c1.run and c1.run.left and not c1.runs, "left the instance: run held open for a corpse run"
+    lua.execute('IsInInstance = function() return true, "party" end')
+    g.FIRE("PLAYER_ENTERING_WORLD")
+    g.FIRE("ENCOUNTER_END", 2746, "Captain Greenskin", 1, 5, 1)
+    run = c1.run
+    assert run.left is None and run.deaths == 1 and len(run.bosses) == 3 and run.bosses[3].kill, "back in: same run"
+    assert run.group[1].name == "Sakkra" and run.group[1]["class"] == "PRIEST" and run.instance == 36
+    lua.execute("IsInInstance = function() return false end")
+    g.FIRE("ZONE_CHANGED_NEW_AREA")
+    lua.execute("WowLink.char.run.left = time() - 4000")
+    g.FIRE("ZONE_CHANGED_NEW_AREA")  # long gone: the run is filed
+    assert c1.run is None and len(c1.runs) == 1 and c1.runs[1].name == "The Deadmines"
+    lua.execute("IsInInstance = nil; GetInstanceInfo = nil; GetNumGroupMembers = nil")
+    lua.execute('UnitName = function(u) if u == "npc" then return "Harruk" end return "Testchar" end')
 
     notes = g.WowLink.char.notes
     n0 = len(notes)
@@ -568,6 +616,8 @@ def main():
     out = run_wl(["status"])
     assert "level 16" in out and "Redridge - hit 16" in out and "NEW" in out and "[>] current" in out
     assert "Weapon skills: Axes 74/80" in out, out
+    assert "!! Goal may be stale (2 levels gained since it was written)" in out, out
+    assert 'Cracked Leather Belt (#4680) is equipped, but the verdict says "Vendor:' in out, out
     out = run_wl(["loot"])
     assert "Chausses of Westfall" in out and "Agility 5" in out and "vs Legs" in out
     assert ("; 22 Block; Chance on hit: Wounds the target for 60 damage over 30 sec.; "
@@ -598,6 +648,19 @@ def main():
     assert "Iron Deposit (mining): 1 spot(s), gathered 2x" in out and "56.1, 47.2" in out, out
     out = run_wl(["nodes", "--herb"])
     assert "Peacebloom" in out and "Iron Deposit" not in out, out
+    out = run_wl(["quests"])
+    assert "from: Gryan Stoutmantle npc 234, " in out and "[map 1436] @ 56.1, 47.2" in out, out
+    assert "(no NPC: an item, a shared quest or an area)" in out, out
+    out = run_wl(["runs"])
+    assert "1 run(s) in 1 instance(s): The Deadmines" in out, out
+    assert "bosses killed: Rhahk'Zor, Captain Greenskin; wipes: Captain Greenskin; deaths 1" in out, out
+    assert "group: Sakkra (16 Priest)" in out or "group: Sakkra (" in out, out
+    out = run_wl(["runs", "testchar", "deadmines"])
+    assert "The Deadmines" in out, out
+    out = run_wl(["quests", "gryan"])
+    assert "#65" in out and "#12" in out and "#88" not in out, out
+    out = run_wl(["done", "65", "12"])
+    assert "from: Gryan Stoutmantle" in out and "turn in: Gryan Stoutmantle" in out, out
     out = run_wl(["vendors", "--item", "oil"])
     assert "Flask of Oil: 1s 20c for 5, limited: 3 left, red (can't use/learn yet)" in out, out
     out = run_wl(["vendors", "gryan"])
@@ -733,6 +796,9 @@ def main():
     assert "Mithril to 225" in out
     out = run_wl(["chars"])
     assert "[craft]" in out and "[quest]" in out, out
+    run_wl(["verdict", "Testchar-Realm", "9999", "Sell: long gone"])
+    out = run_wl(["verdict", "Testchar-Realm", "--prune"])
+    assert "cleared #9999" in out and "1 verdict(s)" in out and "#4680" not in out and "#6087" not in out, out
     print("\nALL OK")
 
 
