@@ -70,7 +70,7 @@ game's **live chat and combat logs**: loot as it drops, and what killed you.
    and links the addon into AddOns. (If you already installed the addon-only zip, it updates that
    copy instead.)
 3. Open the folder in your agent and talk. It follows `AGENTS.md`.
-   In game, **[sync]** (`/wl sync`) reloads the UI to swap data with the agent.
+   In game, **[sync]** (`/wl sync`) reloads the UI to swap data with the agent. On a flight it waits for landing (a reload hides the land-early button); `/wl sync!` reloads anyway.
 
 ## What gets shared
 

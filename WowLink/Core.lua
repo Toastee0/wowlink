@@ -1706,11 +1706,11 @@ function WL:Refresh(now)
 	C_Timer.After(0.4, function() if WL.pending then WL:Refresh(true) end end)
 end
 
-function WL:Sync()
+function WL:Sync(force)
 	if InCombatLockdown() then Print("Can't sync in combat."); return end
-	-- A reload mid-flight loses the game's land-early button, so wait until landed.
-	if UnitOnTaxi and UnitOnTaxi("player") then
-		Print("You're on a flight. Sync after you land (a reload now hides the land-early button).")
+	-- A reload mid-flight loses the game's land-early button, so wait until landed unless forced.
+	if not force and UnitOnTaxi and UnitOnTaxi("player") then
+		Print("You're on a flight: a reload now hides the land-early button. /wl sync! reloads anyway.")
 		return
 	end
 	self:Snapshot()
@@ -1957,7 +1957,7 @@ end
 local HELP = {
 	"|cffffd100/wl copy|r - copy your progress to paste into ChatGPT, Claude or any AI chat",
 	"|cffffd100/wl paste|r - paste the AI's reply to load its goal",
-	"|cffffd100/wl sync [note]|r - for AI agents using tools/wl.py: save progress and load new guidance (reloads UI), with an optional note",
+	"|cffffd100/wl sync [note]|r - for AI agents using tools/wl.py: save progress and load new guidance (reloads UI), with an optional note; /wl sync! also reloads on a flight",
 	"|cffffd100/wl note <text>|r - leave a note for your AI (|cffffd100/wl note|r lists, |cffffd100/wl note clear|r wipes)",
 	"|cffffd100/wl mode [name]|r - switch between your goals (e.g. quest / craft); also the [mode] link on the tracker",
 	"|cffffd100/wl automode|r - toggle auto switching: combat shows the quest goal; resting (inn or city) or a crafting profession window the craft goal",
@@ -1974,9 +1974,9 @@ SlashCmdList.WOWLINK = function(msg)
 	local cmd, rest = (msg or ""):match("^%s*(%S*)%s*(.-)%s*$")
 	cmd = cmd:lower()
 	local ui = WowLinkDB.ui
-	if cmd == "sync" then
+	if cmd == "sync" or cmd == "sync!" then
 		if rest ~= "" then WL:AddNote(rest) end
-		WL:Sync()
+		WL:Sync(cmd == "sync!")
 	elseif cmd == "copy" or cmd == "export" then
 		WL:OpenExport()
 	elseif cmd == "paste" or cmd == "import" then

@@ -604,6 +604,9 @@ def main():
     lua.execute("UnitOnTaxi = function() return true end")
     g.SlashCmdList.WOWLINK("sync")
     assert not g.RELOADED, "sync must not reload during a flight"
+    g.SlashCmdList.WOWLINK("sync!")
+    assert g.RELOADED, "sync! reloads during a flight"
+    g.RELOADED = False
     lua.execute("UnitOnTaxi = nil")
     g.SlashCmdList.WOWLINK("sync off to Redridge")
     assert g.RELOADED and notes[len(notes)].text == "off to Redridge"
