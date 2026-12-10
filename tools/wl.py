@@ -1881,10 +1881,14 @@ def cmd_ah(args):
             continue
         shown += 1
         print(f"{names.get(i, '?')} #{i}")
+        seen_kind = set()
         for city, (p, t) in sorted(rows, key=lambda r: -(r[1][1] or 0)):
             kind = "neutral" if (info.get(city) or {}).get("neutral") else "faction"
             age = int((now - t) // 86400) if t else None
-            print(f"   {city} ({kind}): {coins(p)}{seen_ago(age).replace(', AH', '')}")
+            # One faction's cities share one AH, as do the neutral ones: only the newest scan is current.
+            old = ", older scan of the same AH" if kind in seen_kind else ""
+            seen_kind.add(kind)
+            print(f"   {city} ({kind}): {coins(p)}{seen_ago(age).replace(', AH', '')}{old}")
         if m and isinstance(m, dict) and m.get("p"):
             print(f"   Auctionator latest (any AH): {coins(m['p'])}{seen_ago(m.get('a')).replace(', AH', '')}")
     if not shown:
