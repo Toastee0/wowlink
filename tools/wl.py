@@ -22,6 +22,7 @@
   python tools/wl.py flips [--min 50s] [--recipes|--crafts|--arb]  vendor buys, crafts and AH-to-AH trades that make money
   python tools/wl.py ah [TEXT|ID]          AH prices by city (faction vs. neutral); no argument lists the AHs seen
   python tools/wl.py trainers [TEXT] [--all]            trainers seen: where, and what they teach at what cost and level
+  python tools/wl.py mats [CHAR] RECIPE [N] ... [--buy]  materials for N crafts: own sub-recipes expanded, stock used, shortfall priced
   python tools/wl.py nodes [TEXT] [--herb|--mining]      ore and herb spots gathered (when a gather cast succeeds), by zone
   python tools/wl.py quests [TEXT|ID...]                 quest givers and turn-ins seen (any character): NPC, map, coordinates
   python tools/wl.py runs [CHAR] [TEXT] [--all]         dungeon runs: when, how long, group, boss kills, wipes, deaths
@@ -2137,7 +2138,135 @@ def trainer_line(e):
     return f"{e.get('name')}{rank}: {', '.join(bits)}"
 
 
-COMMANDS = {"changes": cmd_changes, "status": cmd_status, "chars": cmd_chars, "done": cmd_done, "goal": cmd_goal, "show": cmd_show,
+def cmd_mats(args):
+    """mats [CHAR] RECIPE [N] [RECIPE [N]...] [--buy]: everything N crafts of a recipe need, with the
+    character's own known recipes for intermediate parts (Bronze Tube, Whirring Bronze Gizmo...) expanded,
+    stock in bags, bank and mailbox used first, and what's still short with vendor and AH prices.
+    --buy: buy intermediate parts instead of crafting them (expand nothing)."""
+    no_craft = "--buy" in args
+    args = [a for a in args if not a.startswith("--")]
+    db, _ = load_db()
+    chars = (db or {}).get("chars") or {}
+    key = None
+    if args and any(k.lower().split("-")[0] == args[0].lower() for k in chars):
+        key, args = resolve_char(args[0], db), args[1:]
+    key = key or resolve_char(None, db)
+    c = chars.get(key) or {}
+    recipes = {}  # product item id -> recipe; and name -> recipe
+    by_name = {}
+    for prof, r in (c.get("recipes") or {}).items():
+        for x in (r or {}).get("list") or []:
+            x = dict(x, prof=prof)
+            if x.get("id"):
+                recipes[x["id"]] = x
+            by_name[(x.get("name") or "").lower()] = x
+    if not by_name:
+        die(f"{key} has no recorded recipes: open each profession window in game, then /wl sync")
+    # Parse "Name [N]" pairs. Names may be several words; a bare number ends a name.
+    wants, words = [], []
+    def flush(n=1):
+        if words:
+            wants.append((" ".join(words), n))
+            words.clear()
+    for a in args:
+        m = re.fullmatch(r"x?(\d+)", a.lower())
+        if m and words:
+            flush(int(m.group(1)))
+        else:
+            words.append(a)
+    flush()
+    if not wants:
+        die("usage: mats [CHAR] RECIPE [N] [RECIPE [N]...]   e.g. mats Prodigy Ornate Spyglass 5")
+    def find(name):
+        low = name.lower()
+        if low in by_name:
+            return by_name[low]
+        hits = [x for n, x in by_name.items() if low in n]
+        if len(hits) == 1:
+            return hits[0]
+        if not hits:
+            die(f"{key} doesn't know a recipe matching {name!r}")
+        die(f"{name!r} matches several recipes: " + ", ".join(sorted(x["name"] for x in hits)))
+    inv = inv_record(c)
+    stock = {}
+    for where in ("bags", "bank", "mail"):
+        for k, e in (inv.get(where) or {}).items():
+            stock.setdefault(int(k), {"bags": 0, "bank": 0, "mail": 0})[where] += e["n"]
+    left = {i: sum(s.values()) for i, s in stock.items()}  # unreserved stock, used as parts are claimed
+    crafts, base, names, used = {}, {}, {}, {}
+    def need(item_id, name, n, depth=0):
+        names[item_id] = name
+        take = min(left.get(item_id, 0), n)
+        left[item_id] = left.get(item_id, 0) - take
+        used[item_id] = used.get(item_id, 0) + take
+        n -= take
+        if n <= 0:
+            return
+        r = recipes.get(item_id)
+        if r and not no_craft and depth < 8:
+            crafts[item_id] = crafts.get(item_id, 0) + n
+            for rg in r.get("reagents") or []:
+                need(rg.get("id"), rg.get("name"), n * (rg.get("count") or 1), depth + 1)
+        else:
+            base[item_id] = base.get(item_id, 0) + n
+    top = []
+    for name, n in wants:
+        r = find(name)
+        top.append((r, n))
+        for rg in r.get("reagents") or []:
+            need(rg.get("id"), rg.get("name"), n * (rg.get("count") or 1))
+    book = ah_book(db)
+    vend = {}
+    for v in ((db or {}).get("vendors") or {}).values():
+        for x in v.get("items") or []:
+            if x.get("id") in base and x.get("price") and not x.get("altCost") and x.get("limited") is None:
+                unit = x["price"] / (x.get("stack") or 1)
+                if x["id"] not in vend or unit < vend[x["id"]][0]:
+                    vend[x["id"]] = (unit, v)
+    bank_t, mail_t = inv.get("bankT"), inv.get("mailT")
+    print(f"# Materials for {key} (snapshot {ago(inv.get('t'))}; bank as of {ago(bank_t) if bank_t else 'never'}, "
+          f"mailbox as of {ago(mail_t) if mail_t else 'never'}). Each craft is assumed to make 1.")
+    for r, n in top:
+        prof = r.get("prof")
+        rank = ((c.get("recipes") or {}).get(prof) or {}).get("rank")
+        print(f"- {n}x {r['name']} [{r.get('diff')}] ({prof} {rank})")
+    if crafts:
+        print("\n## Make first (your own recipes, after using stock)")
+        for i, n in crafts.items():
+            print(f"- {n}x {names.get(i) or '#' + str(i)} [{recipes[i].get('diff')}]")
+    print("\n## Have (used from stock)")
+    shown = False
+    for i, n in sorted(used.items(), key=lambda t: names.get(t[0]) or ""):
+        if n <= 0:
+            continue
+        s = stock.get(i) or {}
+        where = ", ".join(f"{s[w]} {w}" for w in ("bags", "bank", "mail") if s.get(w))
+        print(f"- {n}x {names.get(i)} (have {where})")
+        shown = True
+    if not shown:
+        print("- nothing")
+    print("\n## Still short")
+    if not base:
+        print("- nothing: you have it all" + (" (take it out of the bank first)" if any(
+            (stock.get(i) or {}).get("bank") for i in used) else ""))
+        return
+    total = 0
+    for i, n in sorted(base.items(), key=lambda t: names.get(t[0]) or ""):
+        bits = []
+        if i in vend:
+            unit, v = vend[i]
+            total += unit * n
+            bits.append(f"vendor {coins(int(unit * n))} ({vendor_where(v)})")
+        if i in book:
+            p, age = book[i]
+            seen = "" if age is None else (" (seen today)" if age == 0 else f" (seen {age}d ago)")
+            bits.append(f"AH ~{coins(int(p * n))}{seen}")
+        print(f"- {n}x {names.get(i) or '#' + str(i)}: " + ("; ".join(bits) or "no vendor or AH price seen"))
+    if total:
+        print(f"Vendor total for what vendors sell: {coins(int(total))}")
+
+
+COMMANDS = {"changes": cmd_changes, "mats": cmd_mats, "status": cmd_status, "chars": cmd_chars, "done": cmd_done, "goal": cmd_goal, "show": cmd_show,
             "clear": cmd_clear, "render": lambda a: print(f"Inbox.lua: {render_inbox()} goal(s)"),
             "check": cmd_check, "setup": cmd_setup, "install": cmd_setup, "loot": cmd_loot, "chat": cmd_chat,
             "combat": cmd_combat, "verdict": cmd_verdict, "brief": cmd_brief, "guild": cmd_guild, "talents": cmd_talents, "vendors": cmd_vendors, "flips": cmd_flips, "ah": cmd_ah, "trainers": cmd_trainers, "nodes": cmd_nodes, "quests": cmd_quests, "runs": cmd_runs,
