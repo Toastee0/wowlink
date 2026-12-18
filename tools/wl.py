@@ -2310,6 +2310,16 @@ def cmd_find(args):
         for slot, e in (inv.get("equipment") or {}).items():
             if e.get("id") is not None:
                 worn.setdefault(str(e["id"]), {"name": e.get("name"), "n": 0})["n"] += 1
+        # The bags themselves: worn bag slots, and bank bag slots as of the last bank visit.
+        c = chars[key]
+        for e in (c.get("snapshot") or {}).get("bagFrames") or []:
+            if e.get("id") is not None:
+                worn.setdefault(str(e["id"]), {"name": e.get("name"), "n": 0})["n"] += 1
+        bank_bags = {}
+        for e in (c.get("bank") or {}).get("bagFrames") or []:
+            if e.get("id") is not None:
+                bank_bags.setdefault(str(e["id"]), {"name": e.get("name"), "n": 0})["n"] += 1
+        places.append(("bank bag slot", bank_bags))
         places.append(("worn", worn))
         for where, items in places:
             for k, e in items.items():

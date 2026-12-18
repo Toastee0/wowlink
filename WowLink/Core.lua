@@ -397,8 +397,13 @@ local function ReadContainerFrames(bagIDs)
 	local toInv = (C_Container and C_Container.ContainerIDToInventoryID) or ContainerIDToInventoryID
 	if not numSlots then return nil end
 	local out = {}
+	-- Clients with bank tabs still answer for the old bank container (-1) with a size, though the
+	-- items live in the tabs; leave it out there so the slot totals stay true.
+	local E = Enum and Enum.BagIndex
+	local tabs = E and E.CharacterBankTab_1 ~= nil
 	for _, bag in ipairs(bagIDs) do
 		local okN, n = pcall(numSlots, bag)
+		if tabs and (bag == -1 or bag == E.Bank) then okN = false end
 		if okN and n and n > 0 then
 			local e = { bag = bag, slots = n }
 			if numFree then
@@ -415,6 +420,7 @@ local function ReadContainerFrames(bagIDs)
 				if link then
 					e.id = tonumber(link:match("item:(%d+)"))
 					e.name = link:match("%[(.-)%]")
+					if e.name and e.name:find("(DNT)", 1, true) then e.name, e.id = "Bank tab", nil end
 				end
 			end
 			out[#out + 1] = e
