@@ -23,6 +23,7 @@
   python tools/wl.py ah [TEXT|ID]          AH prices by city (faction vs. neutral); no argument lists the AHs seen
   python tools/wl.py trainers [TEXT] [--all]            trainers seen: where, and what they teach at what cost and level
   python tools/wl.py mats [CHAR] RECIPE [N] ... [--buy]  materials for N crafts: own sub-recipes expanded, stock used, shortfall priced
+  python tools/wl.py gear [CHAR] | gear CHAR NAME FILE|- [--clear]   recommended gear sets (2 per character), shown in game
   python tools/wl.py bags                              worn bags per character: size, free slots, who needs bigger ones
   python tools/wl.py find TEXT|ID [TEXT|ID...]           which characters hold an item: bags, bank, mailbox, worn
   python tools/wl.py nodes [TEXT] [--herb|--mining]      ore and herb spots gathered (when a gather cast succeeds), by zone
@@ -48,6 +49,10 @@ ROOT = Path(__file__).resolve().parent.parent
 ADDON = ROOT / "WowLink"
 GOALS = ROOT / "goals"
 VERDICTS = ROOT / "verdicts"
+LOADOUTS = ROOT / "loadouts"
+GEAR_SLOTS = ["Head", "Neck", "Shoulder", "Shirt", "Chest", "Waist", "Legs", "Feet", "Wrist", "Hands", "Finger1", "Finger2",
+              "Trinket1", "Trinket2", "Back", "MainHand", "OffHand", "Ranged", "Tabard"]
+MAX_GEAR_SETS = 2
 CONFIG = ROOT / "wowlink.json"
 SNAPS = Path(os.environ.get("WOWLINK_SNAPSHOTS") or ROOT / "snapshots")  # per-character history of snapshots, for `changes`
 SNAPS_KEEP = 200
@@ -626,6 +631,95 @@ def bag_frames_line(frames):
     return f"{total} slots, {free} free: " + "; ".join(parts)
 
 
+def gear_report(key, c, sets, names=None):
+    """Lines describing each recommended gear set against what the character wears and carries."""
+    s = c.get("snapshot") or {}
+    worn = {e.get("equipSlot"): e for e in s.get("equipment") or []}
+    inv = inv_record(c)
+    names = dict(names or {})
+    for where in ("bags", "bank", "mail"):
+        for k, e in (inv.get(where) or {}).items():
+            names.setdefault(int(k), e.get("name"))
+    for e in worn.values():
+        if e.get("id"):
+            names.setdefault(e["id"], e.get("name"))
+    blz = {x.get("name"): x for x in s.get("equipSets") or []}
+    out = []
+    for name, items in sets.items():
+        ok, miss = 0, []
+        for slot, iid in items.items():
+            pair = {"Finger1": "Finger2", "Finger2": "Finger1", "Trinket1": "Trinket2", "Trinket2": "Trinket1"}.get(slot)
+            if (worn.get(slot) or {}).get("id") == iid or (pair and (worn.get(pair) or {}).get("id") == iid):
+                ok += 1
+                continue
+            where = [w for w in ("bags", "bank", "mail") if str(iid) in (inv.get(w) or {})]
+            miss.append(f"{slot}: {names.get(iid) or '#' + str(iid)} ({', '.join(where) or 'not on this character'})")
+        line = f"Gear set {name}: {ok}/{len(items)} worn" + ("; missing " + "; ".join(miss) if miss else "")
+        b = blz.get(name)
+        if b and b.get("items") is not None:
+            diff = [sl for sl, iid in items.items() if b["items"].get(sl) != iid]
+            line += (f". The game's '{name}' set differs in {', '.join(diff)}: re-save it once worn" if diff
+                     else f". The game's '{name}' set matches")
+        out.append(line)
+    if s.get("equipSets"):
+        other = [x.get("name") for x in s["equipSets"] if x.get("name") not in sets]
+        if other:
+            out.append("The game's equipment sets with no recommendation: " + ", ".join(other))
+    return out
+
+
+def cmd_gear(args):
+    """gear [CHAR] | gear CHAR NAME FILE|- | gear CHAR NAME --clear: recommended gear sets (up to 2 per character),
+    shown in game in item tooltips and by /wl gear. FILE is {"Back": 5542, "Legs": 4242, ...} with slot names
+    as in status's Equipped list (Finger1/2 and Trinket1/2 accept either slot)."""
+    db, _ = load_db()
+    chars = (db or {}).get("chars") or {}
+    if len(args) <= 1:
+        key = resolve_char(args[0] if args else None, db)
+        path = LOADOUTS / f"{key}.json"
+        sets = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        if not sets:
+            print(f"{key} has no recommended gear sets. Set one with: wl.py gear {key.split('-')[0]} NAME FILE|-")
+        for line in gear_report(key, chars.get(key) or {}, sets, item_names(db)):
+            print("- " + line)
+        return
+    key = resolve_char(args[0], db, allow_new=True)
+    name = args[1]
+    path = LOADOUTS / f"{key}.json"
+    sets = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+    if len(args) > 2 and args[2] == "--clear":
+        if sets.pop(name, None) is None:
+            die(f"{key} has no gear set named {name!r}")
+    else:
+        if len(args) != 3:
+            die("usage: wl.py gear CHAR NAME FILE|-   or   wl.py gear CHAR NAME --clear")
+        if not re.fullmatch(r"[A-Za-z0-9 '_-]{1,24}", name):
+            die("gear set name: 1-24 letters, digits, spaces, ' _ -")
+        raw = sys.stdin.read() if args[2] == "-" else Path(args[2]).read_text(encoding="utf-8")
+        items = extract_json(raw)
+        if not isinstance(items, dict) or not items:
+            die('gear set must be {"Slot": itemID, ...}')
+        bad = [k for k in items if k not in GEAR_SLOTS]
+        if bad:
+            die(f"unknown slot(s) {', '.join(bad)}; use: {', '.join(GEAR_SLOTS)}")
+        try:
+            items = {k: int(v) for k, v in items.items()}
+        except (TypeError, ValueError):
+            die("item IDs must be numbers")
+        if name not in sets and len(sets) >= MAX_GEAR_SETS:
+            die(f"{key} already has {MAX_GEAR_SETS} gear sets ({', '.join(sets)}): replace one by name or --clear it")
+        sets[name] = {k: items[k] for k in GEAR_SLOTS if k in items}
+    LOADOUTS.mkdir(exist_ok=True)
+    if sets:
+        path.write_text(json.dumps(sets, indent=1), encoding="utf-8")
+    elif path.exists():
+        path.unlink()
+    render_inbox()
+    for line in gear_report(key, chars.get(key) or {}, {name: sets[name]} if name in sets else {}, item_names(db)):
+        print("- " + line)
+    print(f"{key}: {len(sets)} gear set(s). Player: /wl sync, then /wl gear in game.")
+
+
 def cmd_status(args):
     full, as_json = "--full" in args, "--json" in args
     args = [a for a in args if not a.startswith("--")]
@@ -760,6 +854,10 @@ def cmd_status(args):
     if eq:
         w("\n## Equipped (ilvl)")
         w("; ".join(f"{e.get('equipSlot')}: {e.get('name')} ({e.get('ilvl')})" for e in eq))
+    gpath = LOADOUTS / f"{key}.json"
+    if gpath.exists():
+        for line in gear_report(key, c, json.loads(gpath.read_text(encoding="utf-8"))):
+            w(line)
     bl = bag_frames_line(s.get("bagFrames"))
     w("Bags: " + (bl or "not recorded yet (the addon records worn bags from this version on: /wl sync)"))
     if full and (c.get("bank") or {}).get("bagFrames"):
@@ -1396,10 +1494,17 @@ def render_inbox():
     items_lua = "{\n" + "".join(
         f"\t[{lua_str(k)}] = {{\n" + "".join(f"\t\t[{int(i)}] = {lua_str(t)},\n" for i, t in v.items()) + "\t},\n"
         for k, v in items.items()) + "}"
+    gear = {p.stem: json.loads(p.read_text(encoding="utf-8")) for p in sorted(LOADOUTS.glob("*.json"))}
+    gear_lua = "{\n" + "".join(
+        f"\t[{lua_str(k)}] = {{\n" + "".join(
+            f"\t\t[{lua_str(n)}] = {{ " + "".join(f"{s} = {int(i)}, " for s, i in items.items()) + "},\n"
+            for n, items in sets.items()) + "\t},\n"
+        for k, sets in gear.items() if sets) + "}"
     body = to_lua(entries) if entries else "{\n}"
-    text = ("-- Generated by tools/wl.py from goals/*.json and verdicts/*.json. Do not edit by hand.\n"
+    text = ("-- Generated by tools/wl.py from goals/*.json, verdicts/*.json and loadouts/*.json. Do not edit by hand.\n"
             f"WowLink_Inbox = {body}\n\nWowLink_Items = {items_lua}\n\n"
-            f"WowLink_ItemsUpdated = {to_lua(stamps) if stamps else '{}'}\n")
+            f"WowLink_ItemsUpdated = {to_lua(stamps) if stamps else '{}'}\n\n"
+            f"WowLink_Loadouts = {gear_lua}\n")
     inbox = inbox_path()
     inbox.write_text(text, encoding="utf-8", newline="\n")
     lua_ok = check_lua_file(inbox)
@@ -2370,7 +2475,7 @@ def cmd_bags(args):
         print(f"- {key} (level {s.get('level')}): {line}" + (f"  << {'; '.join(hint)}" if hint else ""))
 
 
-COMMANDS = {"bags": cmd_bags, "changes": cmd_changes, "mats": cmd_mats, "find": cmd_find, "status": cmd_status, "chars": cmd_chars, "done": cmd_done, "goal": cmd_goal, "show": cmd_show,
+COMMANDS = {"bags": cmd_bags, "gear": cmd_gear, "changes": cmd_changes, "mats": cmd_mats, "find": cmd_find, "status": cmd_status, "chars": cmd_chars, "done": cmd_done, "goal": cmd_goal, "show": cmd_show,
             "clear": cmd_clear, "render": lambda a: print(f"Inbox.lua: {render_inbox()} goal(s)"),
             "check": cmd_check, "setup": cmd_setup, "install": cmd_setup, "loot": cmd_loot, "chat": cmd_chat,
             "combat": cmd_combat, "verdict": cmd_verdict, "brief": cmd_brief, "guild": cmd_guild, "talents": cmd_talents, "vendors": cmd_vendors, "flips": cmd_flips, "ah": cmd_ah, "trainers": cmd_trainers, "nodes": cmd_nodes, "quests": cmd_quests, "runs": cmd_runs,

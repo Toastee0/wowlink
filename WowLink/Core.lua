@@ -857,6 +857,29 @@ local function ReadEquipment()
 	return out
 end
 
+-- The game's own equipment sets (read only): name and the item in each slot, so the AI can say
+-- when a saved set no longer matches its recommendation.
+local function ReadEquipSets()
+	local E = C_EquipmentSet
+	if not (E and E.GetEquipmentSetIDs and E.GetEquipmentSetInfo) then return nil end
+	local out = {}
+	for _, sid in ipairs(E.GetEquipmentSetIDs() or {}) do
+		local name, _, _, isEquipped, _, _, _, numLost = E.GetEquipmentSetInfo(sid)
+		if name then
+			local e = { name = name, equipped = isEquipped and true or false, lost = numLost }
+			local ids = E.GetItemIDs and E.GetItemIDs(sid)
+			if type(ids) == "table" then
+				e.items = {}
+				for slot, iid in pairs(ids) do
+					if type(iid) == "number" and iid > 0 and SLOT_NAMES[slot] then e.items[SLOT_NAMES[slot]] = iid end
+				end
+			end
+			out[#out + 1] = e
+		end
+	end
+	return out
+end
+
 local function ReadCompleted()
 	local ids = {}
 	if C_QuestLog and C_QuestLog.GetAllCompletedQuestIDs then
@@ -1365,6 +1388,7 @@ function WL:Snapshot()
 	end
 	if not hasWeapons then s.skillAPI = safe(WL.ProbeSkillAPI) end
 	s.equipment = safe(ReadEquipment)
+	s.equipSets = safe(ReadEquipSets)
 	s.talents = safe(ReadTalents) or safe(ReadTalentsTraits)
 	if not s.talents then s.talentAPI = safe(ProbeTalentAPI) end
 	pcall(self.SaveGuild, self)
@@ -2001,14 +2025,94 @@ local function AddVerdict(tt, id)
 	tt:Show()
 end
 
+------------------------------------------------------------------------
+-- Recommended gear sets (WowLink_Loadouts in Inbox.lua): display only. The player equips by hand
+-- and saves the game's own set; nothing here moves an item.
+------------------------------------------------------------------------
+
+local SLOT_INDEX = {}
+for i, n in ipairs(SLOT_NAMES) do SLOT_INDEX[n] = i end
+local SLOT_PAIR = { Finger1 = "Finger2", Finger2 = "Finger1", Trinket1 = "Trinket2", Trinket2 = "Trinket1" }
+
+function WL:GearSets()
+	local g = self:MyEntry(_G.WowLink_Loadouts)
+	return type(g) == "table" and g or nil
+end
+
+local function SortedNames(t)
+	local n = {}
+	for k in pairs(t) do n[#n + 1] = k end
+	table.sort(n)
+	return n
+end
+
+local function WornID(slot)
+	local i = SLOT_INDEX[slot]
+	return i and GetInventoryItemID and GetInventoryItemID("player", i) or nil
+end
+
+-- Worn count, and the missing slots with where each item is: bags, bank, or not on this character.
+function WL:GearStatus(set)
+	local ok, total, miss = 0, 0, {}
+	for _, slot in ipairs(SLOT_NAMES) do
+		local id = set[slot]
+		if id then
+			total = total + 1
+			if WornID(slot) == id or (SLOT_PAIR[slot] and WornID(SLOT_PAIR[slot]) == id) then
+				ok = ok + 1
+			else
+				local where = "not on this character"
+				local count = (C_Item and C_Item.GetItemCount) or GetItemCount
+				if count then
+					local inBags, all = count(id) or 0, count(id, true) or 0
+					if inBags > 0 then where = "in bags" elseif all > 0 then where = "in the bank" end
+				end
+				local name = (C_Item and C_Item.GetItemInfo and C_Item.GetItemInfo(id)) or (GetItemInfo and GetItemInfo(id)) or ("item " .. id)
+				miss[#miss + 1] = slot .. ": " .. name .. " (" .. where .. ")"
+			end
+		end
+	end
+	return ok, total, miss
+end
+
+function WL:PrintGear()
+	local sets = self:GearSets()
+	if not sets or not next(sets) then Print("No recommended gear sets yet: ask your AI for one."); return end
+	for _, name in ipairs(SortedNames(sets)) do
+		local ok, total, miss = self:GearStatus(sets[name])
+		Print(("|cffffd100%s|r: %d/%d worn%s"):format(name, ok, total, ok == total and " - save it in the game's equipment manager" or ""))
+		for _, m in ipairs(miss) do Print("   missing " .. m) end
+	end
+end
+
+local function AddGearLine(tt, id)
+	local sets = id and WL:GearSets()
+	if not sets then return end
+	local hits = {}
+	for _, name in ipairs(SortedNames(sets)) do
+		for slot, iid in pairs(sets[name]) do
+			if iid == id then hits[#hits + 1] = name .. " (" .. slot .. ")" end
+		end
+	end
+	if #hits > 0 then
+		tt:AddLine("Gear set: " .. table.concat(hits, ", "), 0.31, 0.76, 0.97, true)
+		tt:Show()
+	end
+end
+
+local function OnItemTooltip(tt, id)
+	AddVerdict(tt, id)
+	AddGearLine(tt, id)
+end
+
 if TooltipDataProcessor and TooltipDataProcessor.AddTooltipPostCall and Enum and Enum.TooltipDataType then
 	TooltipDataProcessor.AddTooltipPostCall(Enum.TooltipDataType.Item, function(tt, data)
-		if data and data.id then AddVerdict(tt, data.id) end
+		if data and data.id then OnItemTooltip(tt, data.id) end
 	end)
 else
 	local function hook(tt)
 		local _, link = tt:GetItem()
-		if link then AddVerdict(tt, tonumber(link:match("item:(%d+)"))) end
+		if link then OnItemTooltip(tt, tonumber(link:match("item:(%d+)"))) end
 	end
 	GameTooltip:HookScript("OnTooltipSetItem", hook)
 	if ItemRefTooltip then ItemRefTooltip:HookScript("OnTooltipSetItem", hook) end
@@ -2026,6 +2130,7 @@ local HELP = {
 	"|cffffd100/wl mode [name]|r - switch between your goals (e.g. quest / craft); also the [mode] link on the tracker",
 	"|cffffd100/wl automode|r - toggle auto switching: combat shows the quest goal; resting (inn or city) or a crafting profession window the craft goal",
 	"|cffffd100/wl way|r - set the waypoint for the current step",
+	"|cffffd100/wl gear|r - your AI's recommended gear sets: what's worn, and where the rest is",
 	"|cffffd100/wl autoway|r - toggle setting waypoints automatically",
 	"|cffffd100/wl tomtom|r - use TomTom's arrow when installed (on by default) or the game's map pin",
 	"|cffffd100/wl chatlog|r, |cffffd100/wl combatlog|r - toggle the game's own chat / combat logging to disk",
@@ -2060,6 +2165,8 @@ SlashCmdList.WOWLINK = function(msg)
 		WowLinkDB.autoMode = (WowLinkDB.autoMode == false)
 		WL:UpdateAutoWatch()
 		Print("Auto mode " .. (WowLinkDB.autoMode and "on: combat shows your quest goal; resting (inn or city) or opening a crafting profession shows your craft goal" or "off") .. ".")
+	elseif cmd == "gear" then
+		WL:PrintGear()
 	elseif cmd == "way" then
 		if WL.goal and WL.current then WL:SetWaypoint(WL.goal.steps[WL.current]) else Print("No current step.") end
 	elseif cmd == "chatlog" or cmd == "combatlog" then

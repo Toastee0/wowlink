@@ -95,6 +95,7 @@ C_Item = {
   GetItemCount = function(id) return STATE.items[id] or 0 end,
   IsBound = function(loc) return false end,
   GetItemInfo = function(link)
+    if type(link) == "number" then link = "|Hitem:" .. link .. "::|h[?]|h" end
     local id = tonumber(link:match("item:(%d+)"))
     if id == 4680 then return "Cracked Leather Belt", link, 1, 8, 3, "Armor", "Leather", 1, "INVTYPE_WAIST" end
     if id == 6087 then return "Chausses of Westfall", link, 2, 21, 16, "Armor", "Leather", 1, "INVTYPE_LEGS", 0, 1234, 4, 2, 2 end
@@ -327,6 +328,19 @@ def main():
     tt.AddLine = lambda self, t, *a: lines.append(t)
     g.TOOLTIP_FN(tt, lua.table(id=6087))
     assert lines and lines[0].startswith("Coach: Upgrade"), lines
+    # recommended gear sets: tooltip line, and /wl gear reports worn and missing pieces
+    lua.execute('WowLink_Loadouts = { Testchar = { Spellpower = { Waist = 4680, Legs = 6087 } } }')
+    lines.clear()
+    g.TOOLTIP_FN(tt, lua.table(id=4680))
+    assert "Gear set: Spellpower (Waist)" in lines, lines
+    chat = []
+    _print = g.DEFAULT_CHAT_FRAME.AddMessage
+    g.DEFAULT_CHAT_FRAME.AddMessage = lambda self, m: chat.append(m)
+    g.SlashCmdList.WOWLINK("gear")
+    g.DEFAULT_CHAT_FRAME.AddMessage = _print
+    text = "\n".join(chat)
+    assert "1/2 worn" in text and "Legs: Chausses of Westfall" in text, text
+    lua.execute('WowLink_Loadouts = nil')
     g.STATE.level = 14
     g.FIRE("PLAYER_LEVEL_UP", 14)
 
