@@ -726,7 +726,7 @@ def cmd_gear(args):
     elif path.exists():
         path.unlink()
     render_inbox()
-    for line in gear_report(key, chars.get(key) or {}, {name: sets[name]} if name in sets else {}, item_names(db)):
+    for line in gear_report(key, chars.get(key) or {}, sets, item_names(db)):
         print("- " + line)
     print(f"{key}: {len(sets)} gear set(s). Player: /wl sync, then /wl gear in game.")
 
@@ -2420,14 +2420,14 @@ def cmd_find(args):
     db, _ = load_db()
     chars = (db or {}).get("chars") or {}
     book = ah_book(db)
-    hits = {}  # item id -> {"name", "rows": [(char, where, n)]}
+    hits = {}  # (item id, name) -> {"name", "rows": [(char, where, n)]}; suffixed items share an ID
     for key in sorted(chars):
         inv = inv_record(chars[key])
         places = [(w, inv.get(w) or {}) for w in ("bags", "bank", "mail")]
         worn = {}
         for slot, e in (inv.get("equipment") or {}).items():
             if e.get("id") is not None:
-                worn.setdefault(str(e["id"]), {"name": e.get("name"), "n": 0})["n"] += 1
+                worn.setdefault(f"{e['id']}|{e.get('name')}", {"name": e.get("name"), "n": 0})["n"] += 1
         # The bags themselves: worn bag slots, and bank bag slots as of the last bank visit.
         c = chars[key]
         for e in (c.get("snapshot") or {}).get("bagFrames") or []:
@@ -2442,14 +2442,15 @@ def cmd_find(args):
         for where, items in places:
             for k, e in items.items():
                 name = e.get("name") or ""
-                if int(k) in ids or (text and text in name.lower()):
-                    h = hits.setdefault(int(k), {"name": name, "rows": []})
+                iid = int(str(k).split("|")[0])
+                if iid in ids or (text and text in name.lower()):
+                    h = hits.setdefault((iid, name), {"name": name, "id": iid, "rows": []})
                     h["rows"].append((key, where, e["n"]))
     if not hits:
         print(f"No character holds an item matching {' '.join(terms)!r} (bags, bank, mailbox, worn gear).")
         return
     print(f"# Items matching {' '.join(terms)!r} on {len(chars)} character(s). Bank and mailbox are as of the last time each was opened.")
-    for i, h in sorted(hits.items(), key=lambda t: t[1]["name"]):
+    for (i, _), h in sorted(hits.items(), key=lambda t: t[1]["name"]):
         total = sum(n for _, _, n in h["rows"])
         price = ""
         if i in book:
