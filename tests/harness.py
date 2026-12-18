@@ -88,6 +88,7 @@ InCombatLockdown = function() return false end
 ReloadUI = function() RELOADED = true end
 GetInventoryItemLink = function(_, slot)
   if slot == 6 then return "|cffffffff|Hitem:4680:0|h[Cracked Leather Belt]|h|r" end
+  if slot == 31 then return "|cffffffff|Hitem:4245:0|h[Small Silk Pack]|h|r" end
 end
 GetInventoryItemID = function(_, slot) if slot == 6 then return 4680 end end
 C_Item = {
@@ -127,9 +128,11 @@ C_TooltipInfo = {
   end,
 }
 C_Container = {
-  GetContainerNumSlots = function(bag) if bag == 0 then return 2 elseif bag == -1 then return 1 end return 0 end,
+  GetContainerNumSlots = function(bag) if bag == 0 then return 2 elseif bag == -1 then return 1 elseif bag == 1 then return 10 end return 0 end,
+  GetContainerNumFreeSlots = function(bag) if bag == 1 then return 10, 0 end return 0, 0 end,
+  ContainerIDToInventoryID = function(bag) return 30 + bag end,
   GetContainerItemInfo = function(bag, slot)
-    if slot == 1 then return { itemID = 2589, stackCount = STATE.items[2589], hyperlink = "|cffffffff|Hitem:2589::|h[Linen Cloth]|h|r" } end
+    if slot == 1 and bag ~= 1 then return { itemID = 2589, stackCount = STATE.items[2589], hyperlink = "|cffffffff|Hitem:2589::|h[Linen Cloth]|h|r" } end
     if slot == 2 and bag == 0 then return { itemID = 6087, stackCount = 1, hyperlink = "|cff1eff00|Hitem:6087::|h[Chausses of Westfall]|h|r" } end
   end,
 }
@@ -749,12 +752,28 @@ def main():
     lua2.execute("C_Traits.GetTraitDescription = function(e, r) return '|cffffffffIncreases|r block\\nchance by 1%.' end")
     g2.WowLink.Snapshot(g2.WowLink)
     assert g2.WowLinkDB.chars["Testchar-Realm"].snapshot.talents[3].list[1].desc == "Increases block chance by 1%.", "talent tooltip text"
+    bf = g2.WowLinkDB.chars["Testchar-Realm"].snapshot.bagFrames
+    assert bf[1].name == "Backpack" and bf[1].slots == 2, "backpack recorded"
+    assert bf[2].name == "Small Silk Pack" and bf[2].id == 4245 and bf[2].slots == 10 and bf[2].free == 10, "worn bag recorded"
     # a blank logout (no gear, 0 XP to level) must not replace a good snapshot
     good_t = g2.WowLinkDB.chars["Testchar-Realm"].snapshot.t
     lua2.execute("_xpmax, _invlink = UnitXPMax, GetInventoryItemLink; UnitXPMax = function() return 0 end; GetInventoryItemLink = function() return nil end; time = function() return 1999999999 end")
     g2.WowLink.Snapshot(g2.WowLink)
     assert g2.WowLinkDB.chars["Testchar-Realm"].snapshot.t == good_t, "blank logout kept the last good snapshot"
     assert g2.WowLinkDB.chars["Testchar-Realm"].snapshotSkipped == 1999999999, "the skipped save is noted"
+    # an instant logout (inn) can blank the logout snapshot, so keep a recent one in memory:
+    # straight away on a logout countdown or on starting to rest, else at most once a minute on data events
+    lua2.execute("UnitXPMax, GetInventoryItemLink = _xpmax, _invlink; time = function() return 2000000000 end")
+    g2.FIRE("PLAYER_CAMPING")
+    assert g2.WowLinkDB.chars["Testchar-Realm"].snapshot.t == 2000000000, "logout countdown takes a snapshot"
+    assert g2.WowLinkDB.chars["Testchar-Realm"].snapshotSkipped is None, "a good snapshot clears the skipped note"
+    lua2.execute("time = function() return 2000000030 end")
+    g2.WowLink.Refresh(g2.WowLink, True)
+    assert g2.WowLinkDB.chars["Testchar-Realm"].snapshot.t == 2000000000, "data events snapshot at most once a minute"
+    lua2.execute("time = function() return 2000000061 end")
+    g2.WowLink.Refresh(g2.WowLink, True)
+    assert g2.WowLinkDB.chars["Testchar-Realm"].snapshot.t == 2000000061, "a minute later, data events snapshot again"
+    lua2.execute("time = function() return 1999999999 end")
     # goal slots: a craft goal beside the quest goal, each with its own progress; mode switch and auto mode
     wl2, c2 = g2.WowLink, g2.WowLinkDB.chars["Testchar-Realm"]
     ok, msg = wl2.ImportReply(wl2, json.dumps({"slot": "craft", "title": "Blacksmithing to 200", "steps": [

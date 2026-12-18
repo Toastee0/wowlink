@@ -389,6 +389,41 @@ end
 
 local function ReadBags() return ReadContainers(BagIDs("bags")) end
 
+-- The bags themselves (not what's in them): which bag sits in each slot, its size and free space,
+-- so the AI can tell who needs bigger bags. Read only.
+local function ReadContainerFrames(bagIDs)
+	local numSlots = (C_Container and C_Container.GetContainerNumSlots) or GetContainerNumSlots
+	local numFree = (C_Container and C_Container.GetContainerNumFreeSlots) or GetContainerNumFreeSlots
+	local toInv = (C_Container and C_Container.ContainerIDToInventoryID) or ContainerIDToInventoryID
+	if not numSlots then return nil end
+	local out = {}
+	for _, bag in ipairs(bagIDs) do
+		local okN, n = pcall(numSlots, bag)
+		if okN and n and n > 0 then
+			local e = { bag = bag, slots = n }
+			if numFree then
+				local okF, free, family = pcall(numFree, bag)
+				if okF then e.free = free; if family and family ~= 0 then e.family = family end end
+			end
+			if bag == 0 then
+				e.name = "Backpack"
+			elseif bag == -1 or (Enum and Enum.BagIndex and bag == Enum.BagIndex.Bank) then
+				e.name = "Bank"
+			elseif toInv and GetInventoryItemLink then
+				local okI, inv = pcall(toInv, bag)
+				local link = okI and inv and GetInventoryItemLink("player", inv)
+				if link then
+					e.id = tonumber(link:match("item:(%d+)"))
+					e.name = link:match("%[(.-)%]")
+				end
+			end
+			out[#out + 1] = e
+		end
+	end
+	return out
+end
+WL.ReadContainerFrames = ReadContainerFrames
+
 -- The bank can only be read while it's open, so keep the last copy we saw.
 -- Flight paths: like the bank, the game only shows them while a flight master's map is open.
 local function ContinentName()
@@ -523,7 +558,10 @@ end
 function WL:SaveBank()
 	if not (self.char and self.bankOpen) then return end
 	local ok, items = pcall(ReadContainers, BagIDs("bank"))
-	if ok and items then self.char.bank = { t = time(), items = items } end
+	if ok and items then
+		local okF, frames = pcall(ReadContainerFrames, BagIDs("bank"))
+		self.char.bank = { t = time(), items = items, bagFrames = okF and frames or nil }
+	end
 end
 
 -- Mailbox: like the bank, only readable while it's open; keep the last copy we saw.
@@ -1325,6 +1363,7 @@ function WL:Snapshot()
 	if not s.talents then s.talentAPI = safe(ProbeTalentAPI) end
 	pcall(self.SaveGuild, self)
 	s.bags = safe(ReadBags)
+	s.bagFrames = safe(function() return ReadContainerFrames(BagIDs("bags")) end)
 	pcall(self.RefreshPrices, self)
 	s.completedQuests = safe(ReadCompleted)
 	-- On some logouts (disconnects, quitting mid-load) the client answers with
@@ -1693,12 +1732,27 @@ end
 -- Refresh / sync
 ------------------------------------------------------------------------
 
+-- The game writes SavedVariables at logout, but an instant logout (in an inn or city) can tear the
+-- world down before PLAYER_LOGOUT, so the snapshot taken then comes back blank and is thrown away.
+-- Keep a recent one in memory instead: refreshed on data events at most once a minute, out of combat,
+-- and straight away on starting to rest or starting a logout countdown.
+local AUTO_SNAPSHOT_GAP = 60
+
+function WL:AutoSnapshot(force)
+	if not self.char or (InCombatLockdown and InCombatLockdown()) then return end
+	local now = time()
+	if not force and now - (self.lastAutoSnapshot or 0) < AUTO_SNAPSHOT_GAP then return end
+	self.lastAutoSnapshot = now
+	pcall(self.Snapshot, self)
+end
+
 function WL:Refresh(now)
 	if not self.char then return end
 	if now then
 		self.pending = false
 		self:Evaluate()
 		if self.Render then self:Render() end
+		self:AutoSnapshot()
 		return
 	end
 	if self.pending then return end
@@ -1729,7 +1783,7 @@ for _, e in ipairs({ "ADDON_LOADED", "PLAYER_LOGIN", "PLAYER_LOGOUT", "QUEST_LOG
 	"ZONE_CHANGED", "SKILL_LINES_CHANGED", "PLAYER_DEAD", "CHAT_MSG_LOOT", "BANKFRAME_OPENED",
 	"BANKFRAME_CLOSED", "PLAYERBANKSLOTS_CHANGED", "PLAYERBANKBAGSLOTS_CHANGED", "TAXIMAP_OPENED", "TRADE_SKILL_SHOW", "TRADE_SKILL_UPDATE",
 	"TRADE_SKILL_LIST_UPDATE", "GUILD_ROSTER_UPDATE", "MAIL_SHOW", "MAIL_INBOX_UPDATE", "MAIL_CLOSED",
-	"MERCHANT_SHOW", "MERCHANT_UPDATE", "MERCHANT_CLOSED", "PLAYER_UPDATE_RESTING",
+	"MERCHANT_SHOW", "MERCHANT_UPDATE", "MERCHANT_CLOSED", "PLAYER_UPDATE_RESTING", "PLAYER_CAMPING",
 	"TRAINER_SHOW", "TRAINER_UPDATE", "TRAINER_CLOSED", "CHAT_MSG_SKILL", "UNIT_SPELLCAST_SENT", "UNIT_SPELLCAST_SUCCEEDED",
 	"AUCTION_HOUSE_SHOW", "AUCTION_HOUSE_CLOSED", "REPLICATE_ITEM_LIST_UPDATE", "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED",
 	"AUCTION_HOUSE_BROWSE_RESULTS_ADDED", "COMMODITY_SEARCH_RESULTS_UPDATED", "ITEM_SEARCH_RESULTS_UPDATED",
@@ -1850,7 +1904,11 @@ ev:SetScript("OnEvent", function(_, event, a1, a2, a3, a4, a5)
 	elseif event == "PLAYER_REGEN_DISABLED" then
 		if WowLinkDB.autoMode ~= false then WL:SetSlot("quest", "combat") end
 		return
+	elseif event == "PLAYER_CAMPING" then
+		WL:AutoSnapshot(true)
+		return
 	elseif event == "PLAYER_UPDATE_RESTING" then
+		if IsResting and IsResting() then WL:AutoSnapshot(true) end
 		if WowLinkDB.autoMode ~= false and IsResting and IsResting() and WL:ActiveSlot() ~= "craft" then
 			WL:SetSlot("craft", "resting")
 		end

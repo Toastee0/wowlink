@@ -23,6 +23,7 @@
   python tools/wl.py ah [TEXT|ID]          AH prices by city (faction vs. neutral); no argument lists the AHs seen
   python tools/wl.py trainers [TEXT] [--all]            trainers seen: where, and what they teach at what cost and level
   python tools/wl.py mats [CHAR] RECIPE [N] ... [--buy]  materials for N crafts: own sub-recipes expanded, stock used, shortfall priced
+  python tools/wl.py bags                              worn bags per character: size, free slots, who needs bigger ones
   python tools/wl.py find TEXT|ID [TEXT|ID...]           which characters hold an item: bags, bank, mailbox, worn
   python tools/wl.py nodes [TEXT] [--herb|--mining]      ore and herb spots gathered (when a gather cast succeeds), by zone
   python tools/wl.py quests [TEXT|ID...]                 quest givers and turn-ins seen (any character): NPC, map, coordinates
@@ -607,6 +608,24 @@ def fmt_steps(goal, st):
     return lines
 
 
+def bag_frames_line(frames):
+    """'Backpack 16 (3 free), Small Silk Pack 10 (0 free)...' from a recorded bagFrames list, or None."""
+    if not frames:
+        return None
+    parts = []
+    for e in frames:
+        name = e.get("name") or f"bag {e.get('bag')}"
+        bit = f"{name} {e.get('slots')}"
+        if e.get("free") is not None:
+            bit += f" ({e['free']} free)"
+        if e.get("family"):
+            bit += " [special]"
+        parts.append(bit)
+    total = sum(e.get("slots") or 0 for e in frames)
+    free = sum(e.get("free") or 0 for e in frames)
+    return f"{total} slots, {free} free: " + "; ".join(parts)
+
+
 def cmd_status(args):
     full, as_json = "--full" in args, "--json" in args
     args = [a for a in args if not a.startswith("--")]
@@ -741,6 +760,10 @@ def cmd_status(args):
     if eq:
         w("\n## Equipped (ilvl)")
         w("; ".join(f"{e.get('equipSlot')}: {e.get('name')} ({e.get('ilvl')})" for e in eq))
+    bl = bag_frames_line(s.get("bagFrames"))
+    w("Bags: " + (bl or "not recorded yet (the addon records worn bags from this version on: /wl sync)"))
+    if full and (c.get("bank") or {}).get("bagFrames"):
+        w(f"Bank bags (as of {ago(c['bank'].get('t'))}): " + bag_frames_line(c["bank"]["bagFrames"]))
     loot = [x for x in (c.get("loot") or []) if x.get("slot")]
     if loot:
         w(f"\n## Recent gear drops (details: wl.py loot)")
@@ -2315,7 +2338,29 @@ def cmd_find(args):
             print(f"  - {key}: " + ", ".join(bits))
 
 
-COMMANDS = {"changes": cmd_changes, "mats": cmd_mats, "find": cmd_find, "status": cmd_status, "chars": cmd_chars, "done": cmd_done, "goal": cmd_goal, "show": cmd_show,
+def cmd_bags(args):
+    """bags: every character's worn bags (size, free slots), smallest total first: who needs bigger bags."""
+    db, _ = load_db()
+    chars = (db or {}).get("chars") or {}
+    rows = []
+    for key, c in chars.items():
+        s = c.get("snapshot") or {}
+        fr = s.get("bagFrames")
+        rows.append((sum(e.get("slots") or 0 for e in fr) if fr else 9999, key, s, fr))
+    print("# Worn bags by character, fewest slots first. Bags under 10 slots are worth replacing with a Small Silk Pack.")
+    for total, key, s, fr in sorted(rows):
+        line = bag_frames_line(fr) or "not recorded yet (/wl sync on this character)"
+        small = [e.get("name") for e in fr or [] if e.get("bag") != 0 and not e.get("family") and (e.get("slots") or 0) < 10]
+        empty = (4 - len([e for e in fr or [] if e.get("bag") not in (0, None) and not e.get("family")])) if fr else 0
+        hint = []
+        if empty > 0:
+            hint.append(f"{empty} empty bag slot(s)")
+        if small:
+            hint.append("small: " + ", ".join(small))
+        print(f"- {key} (level {s.get('level')}): {line}" + (f"  << {'; '.join(hint)}" if hint else ""))
+
+
+COMMANDS = {"bags": cmd_bags, "changes": cmd_changes, "mats": cmd_mats, "find": cmd_find, "status": cmd_status, "chars": cmd_chars, "done": cmd_done, "goal": cmd_goal, "show": cmd_show,
             "clear": cmd_clear, "render": lambda a: print(f"Inbox.lua: {render_inbox()} goal(s)"),
             "check": cmd_check, "setup": cmd_setup, "install": cmd_setup, "loot": cmd_loot, "chat": cmd_chat,
             "combat": cmd_combat, "verdict": cmd_verdict, "brief": cmd_brief, "guild": cmd_guild, "talents": cmd_talents, "vendors": cmd_vendors, "flips": cmd_flips, "ah": cmd_ah, "trainers": cmd_trainers, "nodes": cmd_nodes, "quests": cmd_quests, "runs": cmd_runs,
