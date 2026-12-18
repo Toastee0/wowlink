@@ -340,6 +340,13 @@ def main():
     g.DEFAULT_CHAT_FRAME.AddMessage = _print
     text = "\n".join(chat)
     assert "1/2 worn" in text and "Legs: Chausses of Westfall" in text, text
+    # a random-suffix entry matches only the named item
+    lua.execute('WowLink_Loadouts = { Testchar = { Spellpower = { Waist = { id = 4680, name = "Cracked Leather Belt of Magic" } } } }')
+    chat.clear()
+    g.DEFAULT_CHAT_FRAME.AddMessage = lambda self, m: chat.append(m)
+    g.SlashCmdList.WOWLINK("gear")
+    g.DEFAULT_CHAT_FRAME.AddMessage = _print
+    assert "0/1 worn" in "\n".join(chat), chat
     lua.execute('WowLink_Loadouts = nil')
     g.STATE.level = 14
     g.FIRE("PLAYER_LEVEL_UP", 14)

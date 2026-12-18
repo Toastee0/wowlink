@@ -2046,19 +2046,29 @@ local function SortedNames(t)
 	return n
 end
 
-local function WornID(slot)
+-- A set entry is an item ID, or { id = ID, name = "Exact Name" } for random-suffix items
+-- ("of Magic" vs. "of Power" share one ID; the name carries the suffix).
+local function EntryID(v) if type(v) == "table" then return v.id, v.name end return v, nil end
+
+local function WornMatches(slot, v)
 	local i = SLOT_INDEX[slot]
-	return i and GetInventoryItemID and GetInventoryItemID("player", i) or nil
+	if not (i and GetInventoryItemID) then return false end
+	local id, name = EntryID(v)
+	if GetInventoryItemID("player", i) ~= id then return false end
+	if not name then return true end
+	local link = GetInventoryItemLink and GetInventoryItemLink("player", i)
+	return link ~= nil and link:match("%[(.-)%]") == name
 end
 
 -- Worn count, and the missing slots with where each item is: bags, bank, or not on this character.
 function WL:GearStatus(set)
 	local ok, total, miss = 0, 0, {}
 	for _, slot in ipairs(SLOT_NAMES) do
-		local id = set[slot]
-		if id then
+		local v = set[slot]
+		if v then
+			local id, wantName = EntryID(v)
 			total = total + 1
-			if WornID(slot) == id or (SLOT_PAIR[slot] and WornID(SLOT_PAIR[slot]) == id) then
+			if WornMatches(slot, v) or (SLOT_PAIR[slot] and WornMatches(SLOT_PAIR[slot], v)) then
 				ok = ok + 1
 			else
 				local where = "not on this character"
@@ -2067,7 +2077,7 @@ function WL:GearStatus(set)
 					local inBags, all = count(id) or 0, count(id, true) or 0
 					if inBags > 0 then where = "in bags" elseif all > 0 then where = "in the bank" end
 				end
-				local name = (C_Item and C_Item.GetItemInfo and C_Item.GetItemInfo(id)) or (GetItemInfo and GetItemInfo(id)) or ("item " .. id)
+				local name = wantName or (C_Item and C_Item.GetItemInfo and C_Item.GetItemInfo(id)) or (GetItemInfo and GetItemInfo(id)) or ("item " .. id)
 				miss[#miss + 1] = slot .. ": " .. name .. " (" .. where .. ")"
 			end
 		end
@@ -2088,10 +2098,14 @@ end
 local function AddGearLine(tt, id)
 	local sets = id and WL:GearSets()
 	if not sets then return end
-	local hits = {}
+	local hits, shown = {}, nil
 	for _, name in ipairs(SortedNames(sets)) do
-		for slot, iid in pairs(sets[name]) do
-			if iid == id then hits[#hits + 1] = name .. " (" .. slot .. ")" end
+		for slot, v in pairs(sets[name]) do
+			local iid, want = EntryID(v)
+			if iid == id and want and shown == nil then
+				shown = (tt.GetItem and tt:GetItem()) or false -- the tooltip's item name, suffix included
+			end
+			if iid == id and (not want or not shown or shown == want) then hits[#hits + 1] = name .. " (" .. slot .. ")" end
 		end
 	end
 	if #hits > 0 then

@@ -647,17 +647,20 @@ def gear_report(key, c, sets, names=None):
     out = []
     for name, items in sets.items():
         ok, miss = 0, []
-        for slot, iid in items.items():
+        for slot, want in items.items():
+            iid, wname = (want["id"], want["name"]) if isinstance(want, dict) else (want, None)
+            def match(e):
+                return (e or {}).get("id") == iid and (wname is None or (e or {}).get("name") == wname)
             pair = {"Finger1": "Finger2", "Finger2": "Finger1", "Trinket1": "Trinket2", "Trinket2": "Trinket1"}.get(slot)
-            if (worn.get(slot) or {}).get("id") == iid or (pair and (worn.get(pair) or {}).get("id") == iid):
+            if match(worn.get(slot)) or (pair and match(worn.get(pair))):
                 ok += 1
                 continue
             where = [w for w in ("bags", "bank", "mail") if str(iid) in (inv.get(w) or {})]
-            miss.append(f"{slot}: {names.get(iid) or '#' + str(iid)} ({', '.join(where) or 'not on this character'})")
+            miss.append(f"{slot}: {wname or names.get(iid) or '#' + str(iid)} ({', '.join(where) or 'not on this character'})")
         line = f"Gear set {name}: {ok}/{len(items)} worn" + ("; missing " + "; ".join(miss) if miss else "")
         b = blz.get(name)
         if b and b.get("items") is not None:
-            diff = [sl for sl, iid in items.items() if b["items"].get(sl) != iid]
+            diff = [sl for sl, v in items.items() if b["items"].get(sl) != (v["id"] if isinstance(v, dict) else v)]
             line += (f". The game's '{name}' set differs in {', '.join(diff)}: re-save it once worn" if diff
                      else f". The game's '{name}' set matches")
         out.append(line)
@@ -670,7 +673,7 @@ def gear_report(key, c, sets, names=None):
 
 def cmd_gear(args):
     """gear [CHAR] | gear CHAR NAME FILE|- | gear CHAR NAME --clear: recommended gear sets (up to 2 per character),
-    shown in game in item tooltips and by /wl gear. FILE is {"Back": 5542, "Legs": 4242, ...} with slot names
+    shown in game in item tooltips and by /wl gear. FILE is {"Back": 5542, "MainHand": {"id": 4570, "name": "Birchwood Maul of Magic"}, ...} with slot names
     as in status's Equipped list (Finger1/2 and Trinket1/2 accept either slot)."""
     db, _ = load_db()
     chars = (db or {}).get("chars") or {}
@@ -702,10 +705,18 @@ def cmd_gear(args):
         bad = [k for k in items if k not in GEAR_SLOTS]
         if bad:
             die(f"unknown slot(s) {', '.join(bad)}; use: {', '.join(GEAR_SLOTS)}")
+        def norm(v):
+            # A bare ID, or {"id": 4570, "name": "Birchwood Maul of Magic"} when a random suffix matters:
+            # suffixed items share one ID, and the name tells them apart.
+            if isinstance(v, dict):
+                if not isinstance(v.get("name"), str) or not v["name"]:
+                    raise ValueError
+                return {"id": int(v["id"]), "name": v["name"]}
+            return int(v)
         try:
-            items = {k: int(v) for k, v in items.items()}
-        except (TypeError, ValueError):
-            die("item IDs must be numbers")
+            items = {k: norm(v) for k, v in items.items()}
+        except (TypeError, ValueError, KeyError):
+            die('each slot takes an item ID, or {"id": ID, "name": "Exact Item Name"} for random-suffix items')
         if name not in sets and len(sets) >= MAX_GEAR_SETS:
             die(f"{key} already has {MAX_GEAR_SETS} gear sets ({', '.join(sets)}): replace one by name or --clear it")
         sets[name] = {k: items[k] for k in GEAR_SLOTS if k in items}
@@ -1497,7 +1508,9 @@ def render_inbox():
     gear = {p.stem: json.loads(p.read_text(encoding="utf-8")) for p in sorted(LOADOUTS.glob("*.json"))}
     gear_lua = "{\n" + "".join(
         f"\t[{lua_str(k)}] = {{\n" + "".join(
-            f"\t\t[{lua_str(n)}] = {{ " + "".join(f"{s} = {int(i)}, " for s, i in items.items()) + "},\n"
+            f"\t\t[{lua_str(n)}] = {{ " + "".join(
+                f"{s} = {int(i)}, " if not isinstance(i, dict) else f"{s} = {{ id = {int(i['id'])}, name = {lua_str(i['name'])} }}, "
+                for s, i in items.items()) + "},\n"
             for n, items in sets.items()) + "\t},\n"
         for k, sets in gear.items() if sets) + "}"
     body = to_lua(entries) if entries else "{\n}"
