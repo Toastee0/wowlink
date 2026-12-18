@@ -1648,6 +1648,15 @@ function WL:SyncGoalState()
 	local c = self.char
 	c.goalStates = c.goalStates or {}
 	if not g then c.goalState = c.goalStates[slot]; self:UpdateAutoWatch(); return end
+	local st = self:SlotState(slot, g)
+	c.goalState = st -- the shown slot's progress (the rest of the addon reads this)
+	self:UpdateAutoWatch()
+end
+
+-- A slot's progress record, made fresh (and announced) when the slot holds a new goal.
+function WL:SlotState(slot, g)
+	local c = self.char
+	c.goalStates = c.goalStates or {}
 	local st = c.goalStates[slot]
 	if not st or st.id ~= g.id then
 		st = { id = g.id, title = g.title, done = {}, received = time() }
@@ -1657,15 +1666,32 @@ function WL:SyncGoalState()
 		if PlaySound and SOUNDKIT and SOUNDKIT.IG_QUEST_LIST_OPEN then pcall(PlaySound, SOUNDKIT.IG_QUEST_LIST_OPEN) end
 	end
 	st.title = g.title
-	c.goalState = st -- the shown slot's progress (the rest of the addon reads this)
-	self:UpdateAutoWatch()
+	return st
+end
+
+-- Goals in slots not on show still tick their auto steps (a flight path learned while the
+-- quest goal is showing counts for the travel goal).
+function WL:EvaluateHidden()
+	for slot, g in pairs(self:Slots()) do
+		if slot ~= self.slot then
+			local st = self:SlotState(slot, g)
+			for i, s in ipairs(g.steps) do
+				if st.done[i] == nil and s.check and self:CheckMet(s.check) then
+					st.done[i] = { how = "auto", t = time() }
+					self:Log(("Step %d done [%s]: %s"):format(i, slot, s.text or ""))
+					Print(("|cff40ff40Step done|r [%s]: %s"):format(slot, s.text or ""))
+				end
+			end
+		end
+	end
 end
 
 function WL:Evaluate()
 	local g = self.goal
+	self.inLog = QuestIDsInLog()
+	self:EvaluateHidden()
 	if not g then self.current = nil; return end
 	local st = self.char.goalState
-	self.inLog = QuestIDsInLog()
 	for i, s in ipairs(g.steps) do
 		-- done[i]: nil = open (auto allowed), table = done, false = unticked by player (auto off)
 		if st.done[i] == nil and s.check and self:CheckMet(s.check) then

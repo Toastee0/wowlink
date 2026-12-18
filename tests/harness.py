@@ -822,6 +822,14 @@ def main():
     lua2.execute('GetTradeSkillLine = function() return "First Aid", 223, 225 end')
     g2.FIRE("TRADE_SKILL_SHOW")
     assert wl2.slot == "quest", "First Aid window keeps the quest goal"
+    # a goal in a slot not on show still ticks its auto steps
+    lua2.execute('''local c = WowLinkDB.chars["Testchar-Realm"]
+      c.pasted = c.pasted or {}
+      c.pasted.travel = { id = 77, updated = 2100000000, title = "Flights", steps = {
+        { text = "Easy", check = { level = 1 } }, { text = "Manual" } } }''')
+    wl2.Evaluate(wl2)
+    assert wl2.slot == "quest" and c2.goalStates.travel.done[1] and not c2.goalStates.travel.done[2], "hidden slot auto-ticks"
+    lua2.execute('WowLinkDB.chars["Testchar-Realm"].pasted.travel = nil')
     lua2.execute('GetTradeSkillLine = function() return "Blacksmithing", 185, 225 end')
     g2.FIRE("TRADE_SKILL_SHOW")
     assert wl2.slot == "craft", "crafting window shows the craft goal"
