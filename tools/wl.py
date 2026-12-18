@@ -23,6 +23,7 @@
   python tools/wl.py ah [TEXT|ID]          AH prices by city (faction vs. neutral); no argument lists the AHs seen
   python tools/wl.py trainers [TEXT] [--all]            trainers seen: where, and what they teach at what cost and level
   python tools/wl.py mats [CHAR] RECIPE [N] ... [--buy]  materials for N crafts: own sub-recipes expanded, stock used, shortfall priced
+  python tools/wl.py find TEXT|ID [TEXT|ID...]           which characters hold an item: bags, bank, mailbox, worn
   python tools/wl.py nodes [TEXT] [--herb|--mining]      ore and herb spots gathered (when a gather cast succeeds), by zone
   python tools/wl.py quests [TEXT|ID...]                 quest givers and turn-ins seen (any character): NPC, map, coordinates
   python tools/wl.py runs [CHAR] [TEXT] [--all]         dungeon runs: when, how long, group, boss kills, wipes, deaths
@@ -2266,7 +2267,55 @@ def cmd_mats(args):
         print(f"Vendor total for what vendors sell: {coins(int(total))}")
 
 
-COMMANDS = {"changes": cmd_changes, "mats": cmd_mats, "status": cmd_status, "chars": cmd_chars, "done": cmd_done, "goal": cmd_goal, "show": cmd_show,
+def cmd_find(args):
+    """find TEXT|ID [TEXT|ID...]: which characters hold an item, and where: bags, bank, mailbox (as of the last
+    time each was opened) and worn gear. TEXT matches part of the item name, case ignored; a number is an item ID."""
+    terms = [a for a in args if not a.startswith("--")]
+    if not terms:
+        die("usage: find TEXT|ID [TEXT|ID...]   e.g. find heavy leather   (several words are one name; quote to be safe)")
+    # Bare numbers are IDs; the remaining words form one name (so `find heavy leather` works unquoted).
+    ids = {int(a) for a in terms if a.isdigit()}
+    text = " ".join(a for a in terms if not a.isdigit()).lower()
+    db, _ = load_db()
+    chars = (db or {}).get("chars") or {}
+    book = ah_book(db)
+    hits = {}  # item id -> {"name", "rows": [(char, where, n)]}
+    for key in sorted(chars):
+        inv = inv_record(chars[key])
+        places = [(w, inv.get(w) or {}) for w in ("bags", "bank", "mail")]
+        worn = {}
+        for slot, e in (inv.get("equipment") or {}).items():
+            if e.get("id") is not None:
+                worn.setdefault(str(e["id"]), {"name": e.get("name"), "n": 0})["n"] += 1
+        places.append(("worn", worn))
+        for where, items in places:
+            for k, e in items.items():
+                name = e.get("name") or ""
+                if int(k) in ids or (text and text in name.lower()):
+                    h = hits.setdefault(int(k), {"name": name, "rows": []})
+                    h["rows"].append((key, where, e["n"]))
+    if not hits:
+        print(f"No character holds an item matching {' '.join(terms)!r} (bags, bank, mailbox, worn gear).")
+        return
+    print(f"# Items matching {' '.join(terms)!r} on {len(chars)} character(s). Bank and mailbox are as of the last time each was opened.")
+    for i, h in sorted(hits.items(), key=lambda t: t[1]["name"]):
+        total = sum(n for _, _, n in h["rows"])
+        price = ""
+        if i in book:
+            p, age = book[i]
+            price = f", AH ~{coins(int(p))}" + ("" if age is None else (" seen today" if age == 0 else f" seen {age}d ago"))
+        print(f"\n{h['name']} #{i}: {total} in all{price}")
+        by_char = {}
+        for key, where, n in h["rows"]:
+            by_char.setdefault(key, []).append(f"{n} {where}")
+        for key, bits in by_char.items():
+            c = chars[key]
+            t = {"bank": (c.get("bank") or {}).get("t"), "mail": (c.get("mail") or {}).get("t")}
+            bits = [b + (f" ({ago(t[b.split()[1]])})" if b.split()[1] in t and t[b.split()[1]] else "") for b in bits]
+            print(f"  - {key}: " + ", ".join(bits))
+
+
+COMMANDS = {"changes": cmd_changes, "mats": cmd_mats, "find": cmd_find, "status": cmd_status, "chars": cmd_chars, "done": cmd_done, "goal": cmd_goal, "show": cmd_show,
             "clear": cmd_clear, "render": lambda a: print(f"Inbox.lua: {render_inbox()} goal(s)"),
             "check": cmd_check, "setup": cmd_setup, "install": cmd_setup, "loot": cmd_loot, "chat": cmd_chat,
             "combat": cmd_combat, "verdict": cmd_verdict, "brief": cmd_brief, "guild": cmd_guild, "talents": cmd_talents, "vendors": cmd_vendors, "flips": cmd_flips, "ah": cmd_ah, "trainers": cmd_trainers, "nodes": cmd_nodes, "quests": cmd_quests, "runs": cmd_runs,
