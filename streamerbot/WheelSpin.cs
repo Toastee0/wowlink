@@ -31,7 +31,7 @@ public class CPHInline
                 long n;
                 if (long.TryParse(Arg(k), out n)) spin[k] = n;
             }
-            foreach (string k in new[] { "skill", "faction", "standing", "zone", "text" })
+            foreach (string k in new[] { "skill", "faction", "standing", "zone", "text", "boss", "node", "name" })
                 if (Arg(k) != null) spin[k] = Arg(k);
         }
 

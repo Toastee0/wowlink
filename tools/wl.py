@@ -628,12 +628,17 @@ def stale_goal(goal, st, c):
     return out
 
 
-def kill_count(c, goal, i):
-    """Kills counted for step i (from 1) of a goal, as of the last sync. Same keys as KillKey in Core.lua."""
+def counted(check):
+    """(kind, how many) for a counted step, else (None, None)."""
+    return next(((k, check[k]) for k in COUNTED if (check or {}).get(k)), (None, None))
+
+
+def step_count(c, goal, i):
+    """The count for step i (from 1) of a goal, as of the last sync. Same keys as CountKey in Core.lua."""
     step = goal["steps"][i - 1]
     key = f"wheel:{step['wheel']}" if step.get("wheel") else f"{goal.get('id')}:{i}"
-    kills = c.get("kills")
-    return int(((kills if isinstance(kills, dict) else {}).get(key) or {}).get("n") or 0)
+    counts = c.get("counts")
+    return int(((counts if isinstance(counts, dict) else {}).get(key) or {}).get("n") or 0)
 
 
 def fmt_steps(goal, st, c=None):
@@ -652,8 +657,8 @@ def fmt_steps(goal, st, c=None):
             mark, first = "[>] current", False
         else:
             mark = "[ ]"
-        need = (step.get("check") or {}).get("kills")
-        count = f" ({min(kill_count(c or {}, goal, i), need)}/{need} kills)" if need and not d else ""
+        kind, need = counted(step.get("check"))
+        count = f" ({min(step_count(c or {}, goal, i), need)}/{need} {kind})" if need and not d else ""
         lines.append(f"  {i}. {mark} {step['text']}{count}")
     return lines
 
@@ -1497,7 +1502,9 @@ def cmd_verdict(args):
 
 CHECK_TYPES = {"level": int, "quest": int, "questInLog": int, "item": int, "count": int, "money": int,
                "zone": (int, str), "skill": str, "rank": int, "flight": str,
-               "rep": str, "standing": str, "kills": int}
+               "rep": str, "standing": str, "kills": int, "quests": int, "bosses": int, "gathers": int,
+               "boss": str, "node": str}
+COUNTED = ("kills", "quests", "bosses", "gathers")  # counted from when the step loads; WL.COUNTED in Core.lua
 STANDINGS = ["Hated", "Hostile", "Unfriendly", "Neutral", "Friendly", "Honored", "Revered", "Exalted"]
 
 
@@ -1556,8 +1563,15 @@ def validate(g):
                 errs.append(f"{w}.check.count needs item")
             if "rank" in s["check"] and "skill" not in s["check"]:
                 errs.append(f"{w}.check.rank needs skill")
-            if isinstance(s["check"].get("kills"), int) and s["check"]["kills"] < 1:
-                errs.append(f"{w}.check.kills must be 1 or more")
+            counted = [k for k in COUNTED if k in s["check"]]
+            if len(counted) > 1:
+                errs.append(f"{w}.check: one of {', '.join(counted)} per step")
+            for k in counted:
+                if isinstance(s["check"][k], int) and s["check"][k] < 1:
+                    errs.append(f"{w}.check.{k} must be 1 or more")
+            for k, needs in (("boss", "bosses"), ("node", "gathers")):
+                if k in s["check"] and needs not in s["check"]:
+                    errs.append(f"{w}.check.{k} needs {needs}")
             if "standing" in s["check"]:
                 if "rep" not in s["check"]:
                     errs.append(f"{w}.check.standing needs rep")

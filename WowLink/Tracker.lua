@@ -134,8 +134,13 @@ local function DescribeCheck(c)
 	if c.item then parts[#parts + 1] = ("have %d of item #%d"):format(c.count or 1, c.item) end
 	if c.money then parts[#parts + 1] = "have " .. GetCoinText(c.money) end
 	if c.skill then parts[#parts + 1] = ("%s %d"):format(c.skill, c.rank or 1) end
-	if c.kills then
-		parts[#parts + 1] = ("kill %d creatures%s"):format(c.kills, c.zone and (" in " .. tostring(c.zone)) or "")
+	local kind, need = WL:Counted(c)
+	if kind then
+		local what = kind == "kills" and "kill %d creatures" or kind == "quests" and "turn in %d quests"
+			or kind == "bosses" and "defeat %d bosses" or "gather from %d nodes"
+		local only = c.boss or c.node
+		parts[#parts + 1] = what:format(need) .. (only and (" (" .. tostring(only) .. ")") or "")
+			.. (c.zone and (" in " .. tostring(c.zone)) or "")
 	elseif c.zone then
 		parts[#parts + 1] = "be in " .. tostring(c.zone)
 	end
@@ -243,8 +248,9 @@ function WL:Render()
 			if not collapsed or isCur then
 				local r = GetRow(i)
 				r.index = i
-				local count = s.check and s.check.kills and not isDone
-					and (" |cffffd100(%d/%d)|r"):format(math.min(self:KillCount(g, i), s.check.kills), s.check.kills) or ""
+				local _, need = self:Counted(s.check)
+				local count = need and not isDone
+					and (" |cffffd100(%d/%d)|r"):format(math.min(self:StepCount(g, i), need), need) or ""
 				r.text:SetText((s.text or "") .. count)
 				if isDone then
 					r.mark:SetText(CHECK)

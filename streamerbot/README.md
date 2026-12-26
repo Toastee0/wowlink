@@ -10,7 +10,7 @@ Do all of this on the PC that plays WoW.
 ## 1. The addon
 
 1. Install Python 3.9 or newer, then download or clone this repo.
-2. In the repo folder run `python tools/wl.py setup`. If you have WowLink from CurseForge (1.4.0 or newer),
+2. In the repo folder run `python tools/wl.py setup`. If you have WowLink from CurseForge (1.5.0 or newer),
    keep it: setup uses that copy.
 3. Log in to each character the wheel can pick and type `/wl sync` once.
 
@@ -46,9 +46,9 @@ Before running **Wheel spin**, set these arguments in the same action:
 | Argument | Example |
 |---|---|
 | `spinCharacter` | `Mira Dawnfield` |
-| `spinType` | `level`, `quest`, `item`, `skill`, `rep`, `zone`, `kill`, `money` or `manual` |
+| `spinType` | `level`, `quest`, `item`, `skill`, `rep`, `zone`, `kill`, `quests`, `boss`, `gather`, `money` or `manual` |
 | `spinLabel` (optional) | `Gain 2 levels` |
-| the type's own fields | `gain` = `2` for `level`; `count` = `50` and `zone` = `Felwood` for `kill`; `text` = `Clear Wailing Caverns` for `manual` |
+| the type's own fields | `gain` = `2` for `level`; `count` = `50` and `zone` = `Felwood` for `kill`; `boss` = `VanCleef` for `boss`; `text` = `Win a duel` for `manual` |
 
 All the types and fields are in [docs/spin-bridge.md](../docs/spin-bridge.md).
 

@@ -1190,6 +1190,7 @@ function WL:GatherDone(unit, a2)
 	local mapID, x, y = PlayerMap()
 	if not mapID or not x or not y then return end
 	x, y = math.floor(x * 1000 + 0.5) / 10, math.floor(y * 1000 + 0.5) / 10
+	self:CountGather(p.kind, p.node, mapID, x, y)
 	WowLinkDB.nodes = WowLinkDB.nodes or {}
 	local key = mapID .. ":" .. p.node
 	local rec = WowLinkDB.nodes[key]
@@ -1609,7 +1610,10 @@ function WL:EncounterEnd(id, name, _, _, success)
 	run.bosses[#run.bosses + 1] = { id = id, name = name, t = time(), kill = success == 1 or success == true or nil }
 	run.last = time()
 	MergeGroup(run)
-	if success == 1 or success == true then self:Log("Killed " .. tostring(name)) end
+	if success == 1 or success == true then
+		self:Log("Killed " .. tostring(name))
+		self:CountBoss(name)
+	end
 end
 
 -- Trainer lists (class and profession trainers), recorded when the trainer window opens.
@@ -1973,40 +1977,74 @@ local function InZone(zone)
 	end
 	local z = zone:lower()
 	local names = { GetZoneText() or "", GetSubZoneText() or "", GetMinimapZoneText and GetMinimapZoneText() or "" }
+	if IsInInstance and IsInInstance() and GetInstanceInfo then names[4] = (GetInstanceInfo()) end -- a dungeon's own name
 	for _, n in ipairs(names) do if n:lower() == z then return true end end
 	return false
 end
 
--- Kill counts ("kills" steps), per character in char.kills. A wheel step is counted under its spin's id, so
--- the count survives the step moving to another goal; other steps under goal id and step number.
-local function KillKey(g, i)
+-- Counted steps: things done since the step loaded, not a state the game can be asked for. Kept per character
+-- in char.counts. A wheel step is counted under its spin's id, so the count survives the step moving to
+-- another goal; other steps under goal id and step number.
+--   kills = creatures, quests = quests turned in, bosses = dungeon and raid bosses (boss = part of a name),
+--   gathers = ore veins and herbs (node = part of a node's name, or "mining" / "herb")
+-- With any of them, zone is where they count.
+WL.COUNTED = { "kills", "quests", "bosses", "gathers" }
+
+-- The step's counted condition and how many it needs, or nil.
+function WL:Counted(check)
+	for _, kind in ipairs(self.COUNTED) do
+		if check and check[kind] then return kind, check[kind] end
+	end
+end
+
+local function CountKey(g, i)
 	local s = g.steps[i]
 	return s.wheel and ("wheel:" .. s.wheel) or (tostring(g.id) .. ":" .. i)
 end
 
-function WL:KillCount(g, i)
-	local e = self.char and self.char.kills and self.char.kills[KillKey(g, i)]
+function WL:StepCount(g, i)
+	local e = self.char and self.char.counts and self.char.counts[CountKey(g, i)]
 	return e and e.n or 0
 end
 
-function WL:CountKill()
+-- fits(check), optional: does this one count for that step?
+function WL:CountOne(kind, fits)
 	local c, counted = self.char, false
 	if not c then return end
 	for slot, g in pairs(self:Slots()) do
 		local st = self:SlotState(slot, g)
 		for i, s in ipairs(g.steps) do
 			local k = s.check
-			if k and k.kills and not st.done[i] and (not k.zone or InZone(k.zone)) then
-				c.kills = c.kills or {}
-				local key = KillKey(g, i)
-				local e = c.kills[key] or { n = 0 }
+			if k and k[kind] and not st.done[i] and (not k.zone or InZone(k.zone)) and (not fits or fits(k)) then
+				c.counts = c.counts or {}
+				local key = CountKey(g, i)
+				local e = c.counts[key] or { n = 0 }
 				e.n, e.t = e.n + 1, time()
-				c.kills[key] = e
+				c.counts[key] = e
 				counted = true
 			end
 		end
 	end
 	if counted then self:Refresh(true) end
+end
+
+local function Has(name, part)
+	return type(name) == "string" and name:lower():find(tostring(part):lower(), 1, true) ~= nil
+end
+
+function WL:CountBoss(name)
+	self:CountOne("bosses", function(k) return not k.boss or Has(name, k.boss) end)
+end
+
+-- A vein takes several swings, each its own cast: the same node in the same place within two minutes is one.
+local VEIN = 120 -- seconds; nodes take longer than that to come back
+function WL:CountGather(kind, node, map, x, y)
+	local last, now = self.lastGather, time()
+	local same = last and last.node == node and last.map == map and now - last.t < VEIN
+		and math.abs(last.x - x) < 0.5 and math.abs(last.y - y) < 0.5
+	self.lastGather = { node = node, map = map, x = x, y = y, t = now }
+	if same then return end
+	self:CountOne("gathers", function(k) return not k.node or k.node:lower() == kind or Has(node, k.node) end)
 end
 
 -- One kill can be announced twice: PARTY_KILL (a killing blow) and the "X dies, you gain N experience" line,
@@ -2022,7 +2060,7 @@ function WL:SeeKill(source)
 	if wait[1] then table.remove(wait, 1); return end
 	table.insert(self.unpaired[source], now)
 	while #self.unpaired[source] > 50 do table.remove(self.unpaired[source], 1) end
-	self:CountKill()
+	self:CountOne("kills")
 end
 
 local function Secret(v) return issecretvalue and issecretvalue(v) or false end
@@ -2055,8 +2093,8 @@ function WL:KillXP(text)
 	if KillXPText(text) then self:SeeKill("xp") end
 end
 
--- c = { level, quest, questInLog, item, count, money, zone, skill, rank, flight, rep, standing, kills };
--- all given must hold. With kills, zone is where they count; n is the step's count so far.
+-- c = { level, quest, questInLog, item, count, money, zone, skill, rank, flight, rep, standing } or one of
+-- WL.COUNTED; all given must hold. n is a counted step's count so far.
 function WL:CheckMet(c, n)
 	if type(c) ~= "table" then return false end
 	if c.level and UnitLevel("player") < c.level then return false end
@@ -2067,7 +2105,8 @@ function WL:CheckMet(c, n)
 	if c.skill and SkillRank(c.skill) < (c.rank or 1) then return false end
 	if c.flight and not self:KnowsFlight(c.flight) then return false end
 	if c.rep and not self:RepMet(c.rep, c.standing) then return false end
-	if c.kills then return (n or 0) >= c.kills end
+	local _, need = self:Counted(c)
+	if need then return (n or 0) >= need end -- zone is where they count, checked when counting
 	if c.zone and not InZone(c.zone) then return false end
 	return true
 end
@@ -2106,7 +2145,7 @@ function WL:EvaluateHidden()
 		if slot ~= self.slot then
 			local st = self:SlotState(slot, g)
 			for i, s in ipairs(g.steps) do
-				if st.done[i] == nil and s.check and self:CheckMet(s.check, self:KillCount(g, i)) then
+				if st.done[i] == nil and s.check and self:CheckMet(s.check, self:StepCount(g, i)) then
 					st.done[i] = { how = "auto", t = time() }
 					self:Log(("Step %d done [%s]: %s"):format(i, slot, s.text or ""))
 					Print(("|cff40ff40Step done|r [%s]: %s"):format(slot, s.text or ""))
@@ -2124,7 +2163,7 @@ function WL:Evaluate()
 	local st = self.char.goalState
 	for i, s in ipairs(g.steps) do
 		-- done[i]: nil = open (auto allowed), table = done, false = unticked by player (auto off)
-		if st.done[i] == nil and s.check and self:CheckMet(s.check, self:KillCount(g, i)) then
+		if st.done[i] == nil and s.check and self:CheckMet(s.check, self:StepCount(g, i)) then
 			st.done[i] = { how = "auto", t = time() }
 			self:Log(("Step %d done: %s"):format(i, s.text or ""))
 			Print("|cff40ff40Step done:|r " .. (s.text or ""))
@@ -2458,6 +2497,7 @@ ev:SetScript("OnEvent", function(_, event, a1, a2, a3, a4, a5)
 	elseif event == "QUEST_TURNED_IN" then
 		WL:Log(("Turned in: %s (#%s)"):format(QuestTitle(a1), tostring(a1)))
 		pcall(WL.RecordQuestNPC, WL, a1, "ender")
+		WL:CountOne("quests")
 	elseif event == "QUEST_ACCEPTED" then
 		local id = a2 or a1 -- classic: (logIndex, questID); modern: (questID)
 		if id then

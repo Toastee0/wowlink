@@ -83,7 +83,9 @@ in game like a quest in the objective tracker. You are a coach, not a bot.
   `flight` (part of a flight path's name, e.g. `"Stonard"`; `status` lists the known ones once the player has opened a flight map),
   `rep` + `standing` (faction name as in `status`, and e.g. `"Honored"`; met at that standing or better),
   `kills` (creatures killed since the goal loaded in game: killing blows by the player or pet, and group kills that give
-  experience; with `zone`, only kills there count. The tracker and `status` show the count).
+  experience), `quests` (turned in), `bosses` (dungeon and raid bosses; `boss` narrows it to part of a name) and
+  `gathers` (ore veins and herbs; `node` narrows it to part of a name, or `"mining"` / `"herb"`). These four count
+  from when the goal loads in game, one per step; with `zone`, only those there count. The tracker and `status` show the count.
 - `waypoint` uses uiMapID and 0-100 coordinates, like guide coordinates. The current step's waypoint is set
   automatically: TomTom's arrow when TomTom is installed, otherwise the game's map pin and supertrack
   arrow. WowLink removes its own waypoint when the step changes or the goal is done.

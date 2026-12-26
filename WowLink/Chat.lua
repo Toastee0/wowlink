@@ -187,7 +187,7 @@ end
 -- Goal cleaning (lenient: keep what's usable, drop what isn't)
 ------------------------------------------------------------------------
 
-local NUM_CHECKS = { "level", "quest", "questInLog", "item", "count", "money", "rank", "kills" }
+local NUM_CHECKS = { "level", "quest", "questInLog", "item", "count", "money", "rank", "kills", "quests", "bosses", "gathers" }
 
 local function CleanGoal(g)
 	if type(g) ~= "table" then return nil, "That isn't a goal object." end
@@ -218,6 +218,8 @@ local function CleanGoal(g)
 					c.rep = Fix(s.check.rep); any = true
 					if type(s.check.standing) == "string" then c.standing = Fix(s.check.standing) end
 				end
+				if c.bosses and type(s.check.boss) == "string" and s.check.boss ~= "" then c.boss = Fix(s.check.boss) end
+				if c.gathers and type(s.check.node) == "string" and s.check.node ~= "" then c.node = Fix(s.check.node) end
 				if c.count and not c.item then c.count = nil end
 				if c.rank and not c.skill then c.rank = nil end
 				if any then st.check = c end
@@ -312,7 +314,9 @@ Rules for the JSON:
   questInLog (picked up or turned in), item + count, money (copper), skill + rank, zone (uiMapID or
   zone name), flight (part of a flight path's name, e.g. "Stonard"; my report lists the ones I know),
   rep + standing (faction name, and "Friendly", "Honored", "Revered" or "Exalted"),
-  kills (that many creatures killed since the goal was loaded; add zone to count only kills there).
+  or a count since the goal was loaded, with optional zone: kills (creatures), quests (quests turned in),
+  bosses (dungeon bosses; optional boss: part of a name), gathers (veins and herbs; optional node: part
+  of a name, or "mining" or "herb"). One count per step.
   Leave "check" out and I'll tick the step myself.
 - "waypoint": uiMapID with 0-100 coordinates. Leave it out unless you're sure. Steps with a
   "flight" check get the flight master's position automatically.

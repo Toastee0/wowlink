@@ -71,18 +71,34 @@ def words(spin, field, n=60):
     return clean(v, n)
 
 
+def gain_or_target(spin, now, what, high):
+    """The number to reach, given as is ("target") or as an amount on top of the last synced value ("gain")."""
+    if "gain" not in spin:
+        return whole(spin, "target", high=high)
+    if now is None:
+        raise Reject(f"no {what} known for this character yet: /wl sync first")
+    return now + whole(spin, "gain", high=high)
+
+
+def add_zone(spin, text, check):
+    """An optional zone for a counted step."""
+    if spin.get("zone") is None:
+        return text
+    zone = check["zone"] = spin["zone"] if type(spin["zone"]) is int else words(spin, "zone")
+    return text + (f" in {zone}" if isinstance(zone, str) else f" on map #{zone}")
+
+
+def plural(n, one, many=None):
+    return f"{n} {one if n == 1 else many or one + 's'}"
+
+
 def make_step(spin, c):
     """(step, target) for a spin, or Reject. Relative targets are fixed from the last synced snapshot."""
     s = c.get("snapshot") or {}
     kind, target = spin.get("type"), None
     if kind == "level":
         level = s.get("level")
-        if "gain" in spin:
-            if not level:
-                raise Reject("no level known for this character yet: /wl sync first")
-            target = level + whole(spin, "gain", high=100)
-        else:
-            target = whole(spin, "target", high=100)
+        target = gain_or_target(spin, level, "level", 100)
         if level and target <= level:
             raise Reject(f"already level {level}")
         if s.get("maxLevel") and target > s["maxLevel"]:
@@ -92,12 +108,14 @@ def make_step(spin, c):
         target = whole(spin, "questId")
         if target in (s.get("completedQuests") or []):
             raise Reject(f"quest {target} is already turned in")
-        text, check = f"Turn in quest #{target}", {"quest": target}
+        text, check = f"Turn in {words(spin, 'name') if spin.get('name') else f'quest #{target}'}", {"quest": target}
     elif kind == "item":
         item, target = whole(spin, "itemId"), whole(spin, "count", default=1)
-        text, check = f"Have {target} of item #{item}", {"item": item, "count": target}
+        text, check = f"Have {target} {words(spin, 'name')}" if spin.get("name") else f"Have {target} of item #{item}", {"item": item, "count": target}
     elif kind == "skill":
-        skill, target = words(spin, "skill"), whole(spin, "target", high=1000)
+        skill = words(spin, "skill")
+        rank = next((x.get("rank") for x in s.get("skills") or [] if str(x.get("name")).lower() == skill.lower()), None)
+        target = gain_or_target(spin, rank, f"{skill} skill", 1000)
         text, check = f"{skill} to {target}", {"skill": skill, "rank": target}
     elif kind == "rep":
         faction, target = words(spin, "faction"), words(spin, "standing").capitalize()
@@ -108,17 +126,39 @@ def make_step(spin, c):
         target = spin["zone"] if type(spin.get("zone")) is int else words(spin, "zone")
         text, check = f"Go to {target}" if isinstance(target, str) else f"Go to map #{target}", {"zone": target}
     elif kind == "money":
-        target = whole(spin, "copper")
+        if "gain" in spin:
+            target = gain_or_target(spin, s.get("money"), "money", 2_000_000_000)
+            text = f"Earn {wl.coins(spin['gain'])} (hold {wl.coins(target)})"
+        else:
+            target = whole(spin, "copper")
+            text = f"Hold {wl.coins(target)}"
         if (s.get("money") or 0) >= target:
             raise Reject("already has that much gold")
-        text, check = f"Hold {wl.coins(target)}", {"money": target}
+        check = {"money": target}
     elif kind == "kill":
         target = whole(spin, "count", high=10000)
-        text, check = f"Kill {target} creature{'s' if target > 1 else ''}", {"kills": target}
-        if spin.get("zone") is not None:
-            zone = spin["zone"] if type(spin["zone"]) is int else words(spin, "zone")
-            text += f" in {zone}" if isinstance(zone, str) else f" on map #{zone}"
-            check["zone"] = zone
+        check = {"kills": target}
+        text = add_zone(spin, f"Kill {plural(target, 'creature')}", check)
+    elif kind == "quests":
+        target = whole(spin, "count", high=1000)
+        check = {"quests": target}
+        text = add_zone(spin, f"Turn in {plural(target, 'quest')}", check)
+    elif kind == "boss":
+        target = whole(spin, "count", high=1000, default=1)
+        check = {"bosses": target}
+        if spin.get("boss") is not None:
+            check["boss"] = words(spin, "boss")
+            text = f"Defeat {check['boss']}" + (f" {target} times" if target > 1 else "")
+        else:
+            text = f"Defeat {plural(target, 'dungeon boss', 'dungeon bosses')}"
+        text = add_zone(spin, text, check)
+    elif kind == "gather":
+        target = whole(spin, "count", high=1000)
+        check, what = {"gathers": target}, "node"
+        if spin.get("node") is not None:
+            node = check["node"] = words(spin, "node")
+            what = {"mining": "ore vein", "herb": "herb"}.get(node.lower(), node + " node")
+        text = add_zone(spin, f"Gather {plural(target, what)}", check)
     elif kind == "manual":
         text, check = words(spin, "text", 90), None
     else:
@@ -139,8 +179,9 @@ def make_step(spin, c):
 def current_value(step, c):
     """Where the character stands on a countable step, as of the last sync."""
     s, k = c.get("snapshot") or {}, step.get("check") or {}
-    if "kills" in k:
-        return min(wl.kill_count(c, {"steps": [step]}, 1), k["kills"])
+    need = wl.counted(k)[1]
+    if need:
+        return min(wl.step_count(c, {"steps": [step]}, 1), need)
     if "level" in k:
         return s.get("level")
     if "money" in k:

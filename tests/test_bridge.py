@@ -15,6 +15,10 @@ import lupa.lua51 as lupa
 
 from harness import ADDON, ROOT, STUBS
 
+sys.path.insert(0, str(ROOT / "tools"))
+import bridge as B  # noqa: E402
+import wl as W  # noqa: E402
+
 LUA_FILES = ("Inbox.lua", "Core.lua", "Tracker.lua", "Nodes.lua", "Chat.lua")
 
 
@@ -120,7 +124,7 @@ def kills():
           STATE.zone = "Felwood"''')
         w.lua.execute(lua)
         g = w.g.WowLink
-        got = (g.KillCount(g, g.goal, 2), g.KillCount(g, g.goal, 3))
+        got = (g.StepCount(g, g.goal, 2), g.StepCount(g, g.goal, 3))
         w.logout()
         return got
 
@@ -143,7 +147,7 @@ def kills():
     w.bridge()
     w.login("Mira", "Dawnfield", "Hunter", 50, saved=False)
     g = w.g.WowLink
-    assert g.goal.title == "Winterspring" and g.KillCount(g, g.goal, 2) == 3, "the spin keeps its count"
+    assert g.goal.title == "Winterspring" and g.StepCount(g, g.goal, 2) == 3, "the spin keeps its count"
     w.lua.execute('''GetTime = function() return 5000 end; STATE.zone = "Felwood"
       UnitGUID = function(u) return u == "pet" and "Pet-0-1-PET" or "Player-1-ME" end
       FIRE("PARTY_KILL", "Pet-0-1-PET", "Creature-0-1-1-1-99-A"); FIRE("PARTY_KILL", "Pet-0-1-PET", "Creature-0-1-1-1-99-B")''')
@@ -151,6 +155,70 @@ def kills():
     w.logout()
     assert w.bridge()[0] == [("k", "complete")]
     print("kill counts: ok")
+
+
+def counts():
+    """Quests, bosses and gathering count by themselves too; gains count from the last sync."""
+    w, me = World(), "Mira Dawnfield"
+    w.login("Mira", "Dawnfield", "Hunter", 50)
+    spins = {"q": ("quests", {"count": 2, "zone": "Felwood"}), "b": ("boss", {"boss": "vancleef"}),
+             "b3": ("boss", {"count": 2, "zone": "The Deadmines"}), "g": ("gather", {"count": 2, "node": "Iron"}),
+             "h": ("gather", {"count": 1, "node": "herb"})}
+    texts = {"q": "Turn in 2 quests in Felwood", "b": "Defeat vancleef", "b3": "Defeat 2 dungeon bosses in The Deadmines",
+             "g": "Gather 2 Iron nodes", "h": "Gather 1 herb"}
+    c = {"snapshot": {"level": 50, "money": 500, "skills": [{"name": "Fishing", "rank": 40}]}}
+    for sid, (kind, f) in spins.items():
+        step, _ = B.make_step({"id": sid, "type": kind, **f}, c)
+        assert step["text"] == "Wheel: " + texts[sid], step
+        assert not W.validate({"title": "x", "steps": [step]})
+    for kind, f, target in (("money", {"gain": 10000}, 10500), ("skill", {"skill": "fishing", "gain": 5}, 45),
+                            ("level", {"gain": 2}, 52)):
+        assert B.make_step({"id": "x", "type": kind, **f}, c)[1] == target
+    assert B.make_step({"id": "x", "type": "item", "itemId": 5, "name": "Linen"}, c)[0]["text"] == "Wheel: Have 1 Linen"
+    for kind, f in (("skill", {"skill": "Mining", "gain": 5}), ("gather", {}), ("boss", {"boss": ""}), ("quests", {"count": 0})):
+        try:
+            B.make_step({"id": "x", "type": kind, **f}, c)
+        except B.Reject:
+            continue
+        raise AssertionError(f"{kind} {f} should be rejected")
+    assert W.validate({"title": "x", "steps": [{"text": "a", "check": {"kills": 1, "quests": 1}}]})
+    assert W.validate({"title": "x", "steps": [{"text": "a", "check": {"boss": "x"}}]})
+
+    # all five on one goal, in game
+    steps = [B.make_step({"id": s, "type": k, **f}, c)[0] for s, (k, f) in spins.items()]
+    w.tool("wl.py", "goal", me, "-", stdin=goal_json("Counts", *steps))
+    w.login("Mira", "Dawnfield", "Hunter", 50, saved=False)
+    w.lua.execute('''
+      NOW, X = 1000000, 0.2
+      time = function() return NOW end
+      C_Map.GetBestMapForUnit = function() return 1418 end
+      C_Map.GetPlayerMapPosition = function() return { GetXY = function() return X, 0.5 end } end
+      local n = 0
+      function GATHER(node, spell)
+        n = n + 1
+        FIRE("UNIT_SPELLCAST_SENT", "player", node, "g" .. n, spell); FIRE("UNIT_SPELLCAST_SUCCEEDED", "player", "g" .. n, spell)
+      end
+      STATE.zone = "Ashenvale"; FIRE("QUEST_TURNED_IN", 1)
+      STATE.zone = "Felwood"; FIRE("QUEST_TURNED_IN", 2)
+      GATHER("Iron Deposit", 2575); NOW = NOW + 3; GATHER("Iron Deposit", 2575) -- one vein, two swings
+      GATHER("Copper Vein", 2575)''')
+    g = w.g.WowLink
+
+    def got():
+        return [g.StepCount(g, g.goal, i) for i in range(1, 6)]
+    assert got() == [1, 0, 0, 1, 0], got()
+    w.lua.execute('''
+      X = 0.6; GATHER("Iron Deposit", 2575); GATHER("Peacebloom", 2366); FIRE("QUEST_TURNED_IN", 3)
+      IsInInstance = function() return true, "party" end
+      GetInstanceInfo = function() return "The Deadmines", "party", 1, "Normal", 5, 0, false, 36 end
+      STATE.zone = "Ironclad Cove"
+      FIRE("ZONE_CHANGED_NEW_AREA")
+      FIRE("ENCOUNTER_END", 1, "Rhahk'Zor", 1, 5, 1); FIRE("ENCOUNTER_END", 2, "Edwin VanCleef", 1, 5, 0)''')
+    done = g.char.goalState.done
+    assert got() == [2, 0, 1, 2, 1] and done[1] and done[4] and done[5] and not done[2], got()
+    w.lua.execute('''FIRE("ENCOUNTER_END", 2, "Edwin VanCleef", 1, 5, 1)''')
+    assert got() == [2, 1, 2, 2, 1] and all(done[i] for i in range(1, 6)), "a wipe doesn't count, the kill does"
+    print("other counts: ok")
 
 
 def names():
@@ -287,4 +355,5 @@ if __name__ == "__main__":
     names()
     bridge()
     kills()
+    counts()
     print("ALL OK")
