@@ -293,7 +293,7 @@ def main():
     lua = lupa.LuaRuntime(unpack_returned_tuples=True)
     lua.execute(STUBS)
     g = lua.globals()
-    for name in ("Inbox.lua", "Core.lua", "Tracker.lua", "Chat.lua"):
+    for name in ("Inbox.lua", "Core.lua", "Tracker.lua", "Nodes.lua", "Chat.lua"):
         lua.execute((proj / "WowLink" / name).read_text(encoding="utf-8"))
     g.FIRE("ADDON_LOADED", "WowLink")
     g.FIRE("PLAYER_LOGIN")
@@ -318,6 +318,28 @@ def main():
     g.FIRE("CHAT_MSG_LOOT", "You receive loot: |cff1eff00|Hitem:6087::::::::14:::::|h[Chausses of Westfall]|h|r.")
     g.FIRE("CHAT_MSG_LOOT", "Bob receives loot: |cff1eff00|Hitem:6087::|h[Chausses of Westfall]|h|r.")
     assert len(g.WowLinkDB.chars["Testchar-Realm"].loot) == 1, "only own loot recorded"
+    # reputation: read, kept when its header is collapsed, and usable as a step check
+    lua.execute("""
+      BBREP = 8804
+      local list = { { name = "Steamwheedle Cartel", isHeader = true },
+        { name = "Booty Bay", factionID = 21, reaction = 5, currentReactionThreshold = 3000, nextReactionThreshold = 9000 } }
+      C_Reputation = {
+        GetNumFactions = function() return COLLAPSED and 1 or 2 end,
+        GetFactionDataByIndex = function(i) list[2].currentStanding = BBREP; list[2].reaction = BBREP >= 9000 and 6 or 5; return list[i] end,
+      }
+    """)
+    wr = g.WowLink
+    wr.Snapshot(wr)
+    rp = wr.char.snapshot.reps[1]
+    assert rp.name == "Booty Bay" and rp.standing == 5 and rp.cur == 5804 and rp.max == 6000 and rp.cat == "Steamwheedle Cartel"
+    chk = lua.table(rep="Booty Bay", standing="Honored")
+    assert not wr.CheckMet(wr, chk) and wr.CheckMet(wr, lua.table(rep="booty bay", standing="friendly"))
+    lua.execute("BBREP = 9054")
+    assert wr.CheckMet(wr, chk), "rep check ticks at the new standing"
+    lua.execute("COLLAPSED = true")
+    wr.Snapshot(wr)
+    assert wr.char.snapshot.reps[1].cur == 5804, "a collapsed header keeps the last values"
+    lua.execute("C_Reputation, COLLAPSED = nil, nil")
     g.FIRE("CHAT_MSG_SKILL", "Your skill in Axes has increased to 74.")
     g.FIRE("CHAT_MSG_SKILL", "Your skill in Axes has increased to 75.")
     g.FIRE("CHAT_MSG_SKILL", "Something unrelated happened.")
@@ -573,6 +595,129 @@ def main():
     iron = nd["1436:Iron Deposit"]
     assert iron and iron.kind == "mining" and len(iron.spots) == 1 and iron.spots[1].n == 2 and iron.spots[1].x == 56.1, iron
     assert nd["1436:Peacebloom"].kind == "herb" and "1436:Bandit" not in list(nd.keys())
+    # known spots as map pins, through HereBeDragons when another addon provides it
+    wlx = g.WowLink
+    assert wlx.ShowNodes(wlx) is None, "no pin library: no pins, no error"
+    lua.execute('''
+      PINS = { world = {}, mini = {} }
+      Minimap = CreateFrame("Frame")
+      HBD_PINS_WORLDMAP_SHOW_PARENT = 1
+      local lib = {
+        RemoveAllWorldMapIcons = function() PINS.world = {} end,
+        RemoveAllMinimapIcons = function() PINS.mini = {} end,
+        AddWorldMapIconMap = function(_, ref, icon, map, x, y) table.insert(PINS.world, { icon = icon, map = map, x = x, y = y }) end,
+        AddMinimapIconMap = function(_, ref, icon, map, x, y) table.insert(PINS.mini, { icon = icon, map = map, x = x, y = y }) end,
+      }
+      LibStub = setmetatable({}, { __call = function(_, name) return name == "HereBeDragons-Pins-2.0" and lib or nil end })
+      WowLinkDB.nodes["1436:Gold Vein"] = { kind = "mining", node = "Gold Vein", map = 1436, spots = { { x = 56.4, y = 47.5, n = 1 }, { x = 20, y = 30, n = 5 } } }
+    ''')
+    assert wlx.ShowNodes(wlx) == 2 and len(g.PINS.world) == 2 and len(g.PINS.mini) == 2, "iron + gold at one spawn share a pin; herbs are off"
+    shared = next(p for p in g.PINS.world.values() if abs(p.x - 0.561) < 1e-6)
+    assert shared.map == 1436 and shared.icon.place.node == "Iron Deposit" and shared.icon.place.counts["Gold Vein"] == 1
+    shared.icon._scripts.OnEnter(shared.icon)
+    g.SlashCmdList.WOWLINK("nodes herbs")
+    assert "Peacebloom" in [n for p in g.PINS.world.values() for n in p.icon.place.nodes.values()]
+    g.SlashCmdList.WOWLINK("nodes")
+    assert all(p.icon.place.kind == "herb" for p in g.PINS.world.values()), "mining off, herbs on"
+    g.SlashCmdList.WOWLINK("nodes herbs"); g.SlashCmdList.WOWLINK("nodes")
+    assert len(g.PINS.world) == 2
+    lua.execute('WowLinkDB.nodes["1436:Gold Vein"] = nil; LibStub = nil')
+    # zone connections: a walked crossing is recorded; a jump, a late sample and a flight are not; quest routing exits
+    lua.execute("""
+      ROUTE = { map = 1436, x = 0.0234, y = 0.4567 }
+      T = 1000
+      GetTime = function() return T end
+      REAL_C_MAP = C_Map
+      C_Map = setmetatable({
+        GetWorldPosFromMapPos = false,
+        GetBestMapForUnit = function() return ROUTE.map end,
+        GetPlayerMapPosition = function() return { GetXY = function() return ROUTE.x, ROUTE.y end } end,
+        GetMapInfo = function(id)
+          if id == 1436 then return { name = "Westfall", parentMapID = 1415, mapType = 3 } end
+          if id == 1433 then return { name = "Redridge Mountains", parentMapID = 1415, mapType = 3 } end
+          if id == 9999 then return { name = "Jasperlode Mine", parentMapID = 1433, mapType = 5 } end
+          return { name = "Eastern Kingdoms", mapType = 2 }
+        end,
+      }, { __index = REAL_C_MAP })
+      C_QuestLog.GetNextWaypoint = function(id) if id == 65 then return 1436, 0.031, 0.502 end end
+      C_QuestLog.GetNextWaypointText = function(id) return "Take the road to Redridge Mountains" end
+      GetQuestUiMapID = function() return 1433 end
+      WowLink.worldEnteredAt = nil
+      WowLink:SamplePosition()
+      T = 1002; ROUTE.map = 9999; ROUTE.x = 0.9781  -- a cave map inside Redridge: counts as Redridge
+    """)
+    g.FIRE("ZONE_CHANGED_NEW_AREA")
+    lua.execute("""
+      WowLink:SamplePosition()
+      T = 1030; ROUTE.map = 1436                    -- 28 s later: no walk evidence
+    """)
+    g.FIRE("ZONE_CHANGED_NEW_AREA")
+    lua.execute("""
+      UnitOnTaxi = function() return true end
+      WowLink:SamplePosition()
+      T = 1031; ROUTE.map = 1433                    -- on a flight
+    """)
+    g.FIRE("ZONE_CHANGED_NEW_AREA")
+    lua.execute("""
+      UnitOnTaxi = nil
+      T = 1100; ROUTE.map, ROUTE.x = 1433, 0.02; WowLink.lastPos = nil; WowLink:SamplePosition()
+      T = 1102; ROUTE.map, ROUTE.x = 1436, 0.99; WowLink:SamplePosition()  -- the ticker sees it before the event
+    """)
+    g.FIRE("ZONE_CHANGED_NEW_AREA")
+    lua.execute("""
+      GetUnitSpeed = function() return 0 end                               -- carried across: a boat
+      T = 1200; ROUTE.map, ROUTE.x = 1436, 0.50; WowLink.lastPos = nil; WowLink:SamplePosition()
+      T = 1202; ROUTE.map, ROUTE.x = 1433, 0.50; WowLink:SamplePosition()
+      GetUnitSpeed = nil
+    """)
+    st = g.WowLinkDB.routeStats
+    assert st.walk == 2 and st.ride == 1 and st.gap == 1 and st.flight == 1, dict(st.items())
+    back = g.WowLinkDB.crossings["1433>1436"]
+    assert len(back.spots) == 1 and back.spots[1].n == 1 and not back.spots[1].ride, "ticker crossing counted once"
+    boat = g.WowLinkDB.crossings["1436>1433"]
+    assert len(boat.spots) == 2 and boat.spots[2].ride and not boat.spots[1].ride
+    lua.execute('WowLinkDB.crossings["1433>1436"] = nil; table.remove(WowLinkDB.crossings["1436>1433"].spots)')
+    # travel times: a flight (with a /reload in mid-air), a flight joined in mid-air, a boat with its wait
+    lua.execute("""
+      REAL_TIME = time
+      time = function() return T end
+      local function tick(n) for _ = 1, n do T = T + 2; WowLink:TrackTrip() end end
+      TAXI = false
+      UnitOnTaxi = function() return TAXI end
+      TakeTaxiNode = function() end
+      hooksecurefunc = function(name, fn) local o = _G[name]; _G[name] = function(...) o(...); fn(...) end end
+      WowLink.taxiHooked = nil; WowLink:HookTaxi()
+      WowLink.worldEnteredAt, WowLink.tripPos, WowLink.groundTicks = nil, nil, 0
+      WowLink.taxiNodes = { { name = "Sentinel Hill, Westfall", slot = 1, current = true }, { name = "Lakeshire, Redridge", slot = 2 } }
+      tick(5); TakeTaxiNode(2); TAXI = true; tick(60)
+      WowLink.taxiPick, WowLink.groundTicks = nil, 0        -- /reload: only SavedVariables survive
+      T = T + 20; tick(30); TAXI = false; tick(3)
+      WowLink.groundTicks = 0; TAXI = true; tick(20); TAXI = false; tick(3)   -- no takeoff seen: not timed
+      GetUnitSpeed = function() return SPEED end
+      SPEED = 7; ROUTE.map, ROUTE.x = 1436, 0.10; tick(2)
+      SPEED = 0; tick(30)                                   -- a minute on the dock
+      for i = 1, 40 do ROUTE.x = 0.10 + i / 200; tick(1) end
+      ROUTE.map = 1433
+      for i = 1, 40 do ROUTE.x = 0.50 + i / 200; tick(1) end
+      SPEED = 7; tick(35)
+      GetUnitSpeed, UnitOnTaxi, TakeTaxiNode, hooksecurefunc = nil, nil, nil, nil
+      time = REAL_TIME
+    """)
+    tr = g.WowLinkDB.trips
+    assert sorted(tr.keys()) == ["fly:Sentinel Hill, Westfall>Lakeshire, Redridge", "ride:Westfall>Redridge Mountains"], list(tr.keys())
+    fl, bo = tr["fly:Sentinel Hill, Westfall>Lakeshire, Redridge"], tr["ride:Westfall>Redridge Mountains"]
+    assert fl.n == 1 and 198 <= fl.total <= 202, fl.total
+    assert any("Flew: Sentinel Hill, Westfall to Lakeshire, Redridge in 3:2" in e.e for e in g.WowLink.char.journal.values())
+    assert 158 <= bo.total <= 162 and 58 <= bo.wait <= 62, (bo.total, bo.wait)
+    assert g.WowLinkDB.flying is None and g.WowLinkDB.riding is None
+    lua.execute("C_Map = REAL_C_MAP; GetTime = nil; C_QuestLog.GetNextWaypoint = nil")
+    cr = g.WowLinkDB.crossings
+    assert list(cr.keys()) == ["1436>1433"], list(cr.keys())
+    s = cr["1436>1433"].spots[1]
+    assert cr["1436>1433"].fromZone == "Westfall" and cr["1436>1433"].toZone == "Redridge Mountains"
+    assert s.fx == 2.3 and s.fy == 45.7 and s.tx == 97.8 and s.n == 1, (s.fx, s.fy, s.tx, s.n)
+    exit_ = g.WowLinkDB.exits["1436:3:50"]
+    assert exit_.text == "Take the road to Redridge Mountains" and exit_.toward["Redridge Mountains"] and exit_.x == 3.1, exit_
     # quest givers and turn-ins: the quest window's NPC, remembered for when the event fires after it closes
     lua.execute("""
       UnitName = function(u) if u == "npc" then return "Gryan Stoutmantle" end return "Testchar" end
@@ -631,6 +776,11 @@ def main():
     g.SlashCmdList.WOWLINK("sync!")
     assert g.RELOADED, "sync! reloads during a flight"
     g.RELOADED = False
+    g.SlashCmdList.WOWLINK("flightsync")
+    g.SlashCmdList.WOWLINK("sync")
+    assert g.RELOADED, "flightsync on: plain sync reloads during a flight"
+    g.SlashCmdList.WOWLINK("flightsync")
+    g.RELOADED = False
     lua.execute("UnitOnTaxi = nil")
     g.SlashCmdList.WOWLINK("sync off to Redridge")
     assert g.RELOADED and notes[len(notes)].text == "off to Redridge"
@@ -675,6 +825,16 @@ def main():
     assert "Iron Deposit (mining): 1 spot(s), gathered 2x" in out and "56.1, 47.2" in out, out
     out = run_wl(["nodes", "--herb"])
     assert "Peacebloom" in out and "Iron Deposit" not in out, out
+    out = run_wl(["routes"])
+    assert "Westfall 2.3, 45.7 -> Redridge Mountains 97.8, 45.7" in out, out
+    assert "Westfall 3.1, 50.2 [map 1436]: \"Take the road to Redridge Mountains\" toward Redridge Mountains" in out, out
+    assert "Timed flights and boats" in out and "Sentinel Hill, Westfall -> Lakeshire, Redridge: 3:2" in out and "wait 1:0" in out, out
+    out = run_wl(["routes", "westfall", "--to", "redridge"])
+    assert "About " in out and " min" in out, out
+    assert "1. Westfall -> Redridge Mountains: walked: Westfall 2.3, 45.7" in out, out
+    run_wl(["routes", "link", "Redridge Mountains", "Durotar", "boat (test)"])
+    out = run_wl(["routes", "west", "--to", "durotar"])
+    assert "2 leg(s)" in out and "2. Redridge Mountains -> Durotar: boat (test)" in out, out
     out = run_wl(["quests"])
     assert "from: Gryan Stoutmantle npc 234, " in out and "[map 1436] @ 56.1, 47.2" in out, out
     assert "(no NPC: an item, a shared quest or an area)" in out, out
@@ -736,7 +896,7 @@ def main():
     lua2 = lupa.LuaRuntime(unpack_returned_tuples=True)
     lua2.execute(STUBS)
     lua2.execute((sv_dir / "WowLink.lua").read_text(encoding="utf-8"))
-    for name in ("Inbox.lua", "Core.lua", "Tracker.lua", "Chat.lua"):
+    for name in ("Inbox.lua", "Core.lua", "Tracker.lua", "Nodes.lua", "Chat.lua"):
         lua2.execute((proj / "WowLink" / name).read_text(encoding="utf-8"))
     g2 = lua2.globals()
     g2.STATE.level, g2.STATE["items"][2589], g2.STATE.completed[12] = 16, 10, True

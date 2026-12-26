@@ -332,9 +332,42 @@ def load_db():
         db["chars"] = {}
     # early addon versions keyed "Name-" when the client gave no realm
     db["chars"] = {k.rstrip("-"): v for k, v in (db.get("chars") or {}).items()}
+    adopt_full_names(db)
     record_history(db)
     apply_faction_prices(db)
     return db, p
+
+
+def first_name(key):
+    """'Toastee' from 'Toastee', 'Toastee-Realm', 'Toastee Zero' or 'Toastee Zero-Realm'."""
+    return re.split(r"[ -]", key, maxsplit=1)[0]
+
+
+def adopt_full_names(db):
+    """The addon now keys characters by full name where the game has surnames ("Toastee Zero"). Once a
+    character's record has moved, move its goal, verdict, gear and history files too. Files stay put
+    when several characters share the first name, since they could be anyone's."""
+    chars = db.get("chars") or {}
+    moved = False
+    for key in chars:
+        m = re.fullmatch(r"([^ -]+) [^-]+(-.*)?", key)
+        if not m or [first_name(k) for k in chars].count(m[1]) > 1:
+            continue
+        for old in {m[1] + (m[2] or ""), m[1]}:
+            pairs = [(p, GOALS / (key + p.name[len(old):])) for p in GOALS.glob("*.json")
+                     if p.name == old + ".json" or p.name.startswith(old + ".")]
+            pairs += [(d / (old + ext), d / (key + ext)) for d, ext in
+                      ((VERDICTS, ".json"), (LOADOUTS, ".json"), (GOALS / "history", ""), (SNAPS, ""))]
+            for src, dst in pairs:
+                if src.exists() and not dst.exists():
+                    try:
+                        src.rename(dst)
+                    except OSError as e:
+                        print(f"warning: couldn't move {src.name} to {dst.name}: {e}", file=sys.stderr)
+                        continue
+                    moved = True
+    if moved:
+        render_inbox()
 
 
 def apply_faction_prices(db):
@@ -358,25 +391,26 @@ def apply_faction_prices(db):
 
 
 def resolve_char(name, db, allow_new=False):
-    keys = set((db or {}).get("chars", {}) or {}) | {p.stem for p in GOALS.glob("*.json")}
+    chars = (db or {}).get("chars") or {}
     if not name:
-        chars = (db or {}).get("chars") or {}
         dated = [(c.get("snapshot", {}).get("t", 0), k) for k, c in chars.items() if isinstance(c, dict)]
         if not dated:
             die("no characters yet: log in with the addon enabled, then /wl sync")
         return max(dated)[1]
     low = name.lower()
-    exact = [k for k in keys if k.lower() == low]
-    if exact:
-        return exact[0]
-    part = [k for k in keys if k.lower().split("-")[0] == low]
-    if len(part) == 1:
-        return part[0]
-    if len(part) > 1:
-        die(f"{name!r} is ambiguous: {', '.join(sorted(part))}")
+    goals = goal_files()
+    for keys in (chars, goals):  # characters the game knows come first; then ones with only a goal file
+        exact = [k for k in keys if k.lower() == low]
+        if exact:
+            return exact[0]
+        part = [k for k in keys if low in (k.lower().split("-")[0], first_name(k).lower())]
+        if len(part) == 1:
+            return part[0]
+        if len(part) > 1:
+            die(f"{name!r} is ambiguous, use the full name in quotes: {', '.join(sorted(part))}")
     if allow_new:
         return name
-    die(f"unknown character {name!r}; known: {', '.join(sorted(keys)) or 'none'}")
+    die(f"unknown character {name!r}; known: {', '.join(sorted(set(chars) | set(goals))) or 'none'}")
 
 
 # ---------------------------------------------------------------- formatting
@@ -512,6 +546,7 @@ def inv_record(c):
         "skills": {x.get("name"): x.get("rank") for x in s.get("skills") or [] if x.get("name")},
         "quests": {str(q.get("id")): q.get("title") for q in s.get("quests") or [] if q.get("id")},
         "completed": len(s.get("completedQuests") or []),
+        "reps": {r["name"]: r for r in s.get("reps") or [] if r.get("name")},
     }
 
 
@@ -839,6 +874,8 @@ def cmd_status(args):
             prof.append(x)
     if prof:
         w("\n## Professions: " + ", ".join(f"{x['name']} {x.get('rank')}/{x.get('max')}" for x in prof))
+    if s.get("reps"):
+        w("Reputation: " + ", ".join(fmt_rep(r) for r in s["reps"]))
     ups = c.get("skillUps") or {}
     listed = {x.get("name") for x in sk}
     ups = {k: v for k, v in ups.items() if k not in listed and isinstance(v, dict)}
@@ -1003,7 +1040,7 @@ def cmd_runs(args):
     key, text = None, ""
     if args:
         low = args[0].lower()
-        hit = [k for k in chars if k.lower() == low or k.lower().split("-")[0] == low]
+        hit = [k for k in chars if low in (k.lower(), k.lower().split("-")[0], first_name(k).lower())]
         if len(hit) == 1:
             key, text = hit[0], " ".join(args[1:]).lower()
         else:
@@ -1286,6 +1323,18 @@ def cmd_changes(args):
     if sk:
         print("\n## Skills\n" + ", ".join(sk))
 
+    ro, rc = old.get("reps") or {}, cur.get("reps") or {}
+    rp = []
+    for n in sorted(rc) if ro else []:  # nothing to compare with before the first recorded sync
+        d = (rc[n].get("total") or 0) - ((ro.get(n) or {}).get("total") or 0)
+        if n not in ro:
+            rp.append(f"{fmt_rep(rc[n])} (new)")
+        elif d:
+            up = " NEW STANDING" if rc[n].get("standing") != ro[n].get("standing") else ""
+            rp.append(f"{n} {d:+d} (now {fmt_rep(rc[n])[len(n) + 1:]}){up}")
+    if rp:
+        print("\n## Reputation\n" + "\n".join("- " + x for x in rp))
+
     qo, qc = old.get("quests") or {}, cur.get("quests") or {}
     done = set((c.get("snapshot") or {}).get("completedQuests") or [])
     new_q = [f"{qc[i]} (#{i})" for i in qc if i not in qo]
@@ -1349,7 +1398,7 @@ def cmd_combat(args):
     minutes = int(args[0]) if args else 30
     db, _ = load_db()
     key = resolve_char(args[1] if len(args) > 1 else None, db)
-    me = key.split("-")[0]
+    me = key.split("-")[0].replace(" ", "-")  # the log writes "Name-Surname-Realm"
     logs = sorted((WOW / "Logs").glob("WoWCombatLog*.txt"), key=lambda p: p.stat().st_mtime)
     if not logs:
         die("no combat log yet: combat logging starts when the addon loads (or type /combatlog)")
@@ -1434,7 +1483,15 @@ def cmd_verdict(args):
 # ---------------------------------------------------------------- goals
 
 CHECK_TYPES = {"level": int, "quest": int, "questInLog": int, "item": int, "count": int, "money": int,
-               "zone": (int, str), "skill": str, "rank": int, "flight": str}
+               "zone": (int, str), "skill": str, "rank": int, "flight": str,
+               "rep": str, "standing": str}
+STANDINGS = ["Hated", "Hostile", "Unfriendly", "Neutral", "Friendly", "Honored", "Revered", "Exalted"]
+
+
+def fmt_rep(r):
+    st = r.get("standing") or 0
+    name = STANDINGS[st - 1] if 1 <= st <= 8 else "?"
+    return f"{r.get('name')} {name}" + (f" {r.get('cur')}/{r.get('max')}" if r.get("max") else "")
 
 
 def validate(g):
@@ -1467,8 +1524,10 @@ def validate(g):
         errs.append("more than 12 steps: split it into a smaller goal")
     for i, s in enumerate(steps, 1):
         w = f"steps[{i}]"
-        if not keys(s, ["text", "detail", "check", "waypoint"], w):
+        if not keys(s, ["text", "detail", "check", "waypoint", "wheel"], w):
             continue
+        if "wheel" in s and not isinstance(s["wheel"], str):
+            errs.append(f"{w}.wheel must be a string (the spin's id, set by tools/bridge.py)")
         if not isinstance(s.get("text"), str) or not s["text"].strip():
             errs.append(f"{w}.text is required")
         if "detail" in s and not isinstance(s["detail"], str):
@@ -1484,6 +1543,11 @@ def validate(g):
                 errs.append(f"{w}.check.count needs item")
             if "rank" in s["check"] and "skill" not in s["check"]:
                 errs.append(f"{w}.check.rank needs skill")
+            if "standing" in s["check"]:
+                if "rep" not in s["check"]:
+                    errs.append(f"{w}.check.standing needs rep")
+                if str(s["check"]["standing"]).capitalize() not in STANDINGS:
+                    errs.append(f"{w}.check.standing must be one of {', '.join(STANDINGS)}")
         if "waypoint" in s and keys(s["waypoint"], ["map", "x", "y", "label"], f"{w}.waypoint"):
             wp = s["waypoint"]
             if not isinstance(wp.get("map"), int):
@@ -1546,6 +1610,23 @@ def extract_json(raw):
         ". Paste the AI's reply or just its ```json block.")
 
 
+def next_goal_id(key, cdata):
+    """An id higher than any this character has used, in its goal files or in game."""
+    used = [(st or {}).get("id") or 0 for st in (cdata.get("goalStates") or {}).values()]
+    used.append((cdata.get("goalState") or {}).get("id") or 0)
+    used += [g.get("id") or 0 for g in (cdata.get("pasted") or {}).values() if isinstance(g, dict)] \
+        if isinstance(cdata.get("pasted"), dict) else []
+    used += [g.get("id") or 0 for g in (goal_files().get(key) or {}).values()]
+    return max(used + [0]) + 1
+
+
+def save_goal(key, slot, gid, g):
+    goal = {"id": gid, "updated": int(time.time()), **g}
+    GOALS.mkdir(exist_ok=True)
+    goal_path(key, slot).write_text(json.dumps(goal, indent=2, ensure_ascii=False), encoding="utf-8")
+    return goal
+
+
 def cmd_goal(args):
     keep = "--keep-id" in args
     clip = "--clip" in args
@@ -1566,17 +1647,13 @@ def cmd_goal(args):
     g = ascii_fix(g)
     old = load_goal(key, slot)
     cdata = (((db or {}).get("chars") or {}).get(key) or {})
-    sv_id = max([0] + [(st or {}).get("id") or 0 for st in (cdata.get("goalStates") or {}).values()]
-                + [(cdata.get("goalState") or {}).get("id") or 0])
     if keep and old:
         gid = old["id"]
     else:
-        gid = max([old["id"] if old else 0, sv_id] + [x.get("id", 0) for x in (goal_files().get(key) or {}).values()]) + 1
+        gid = next_goal_id(key, cdata)
         if old:
             archive_goal(key, slot, old)
-    goal = {"id": gid, "updated": int(time.time()), **g}
-    GOALS.mkdir(exist_ok=True)
-    goal_path(key, slot).write_text(json.dumps(goal, indent=2, ensure_ascii=False), encoding="utf-8")
+    goal = save_goal(key, slot, gid, g)
     if verdicts:
         path = VERDICTS / f"{key}.json"
         data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
@@ -1873,6 +1950,278 @@ def cmd_nodes(args):
                     print(f"    {s.get('x')}, {s.get('y')}{sub}{times}")
     if not text and len(zones) > 1:
         print("\n(Name a zone or node, e.g. `nodes badlands` or `nodes mithril`, to list coordinates.)")
+
+
+ROUTES_FILE = ROOT / "routes.json"
+# Flight point names shorten some zones ("Grom'gol, Stranglethorn"); map them to the map's zone name.
+FLIGHT_ZONE_ALIASES = {"stranglethorn": "Stranglethorn Vale", "tirisfal": "Tirisfal Glades", "arathi": "Arathi Highlands",
+                       "hillsbrad": "Hillsbrad Foothills", "silverpine": "Silverpine Forest", "hinterlands": "The Hinterlands",
+                       "barrens": "The Barrens", "stonetalon": "Stonetalon Mountains", "dustwallow": "Dustwallow Marsh",
+                       "thousand needles": "Thousand Needles", "eastern plaguelands": "Eastern Plaguelands"}
+
+
+def load_links():
+    if ROUTES_FILE.exists():
+        return json.loads(ROUTES_FILE.read_text(encoding="utf-8")).get("links") or []
+    return []
+
+
+def save_links(links):
+    ROUTES_FILE.write_text(json.dumps({"links": links}, indent=1, ensure_ascii=False), encoding="utf-8")
+
+
+# Guessed minutes for legs nobody has timed. Only for ranking routes; always shown as guesses.
+GUESS_MIN = {"walk": 3.0, "ride": 6.0, "link": 6.0, "fly": 6.0}
+
+
+def mins(secs):
+    return f"{int(secs) // 60}:{int(secs) % 60:02d}"
+
+
+def flight_minutes(db, key):
+    """f(from, to) -> (minutes, how). Recorded times first, then the return flight's, then a guess
+    scaled from recorded flights on that continent (paths wind, so never from distance alone)."""
+    trips = [t for t in ((db or {}).get("trips") or {}).values() if t.get("kind") == "fly" and t.get("n")]
+    timed = {(t["from"], t["to"]): t for t in trips}
+    pos = {}
+    for c in ((db or {}).get("chars") or {}).values():
+        for f in (c.get("flight") or {}).values():
+            pos.update(f.get("pos") or {})
+
+    def dist(a, b):
+        p, q = pos.get(a), pos.get(b)
+        if not (p and q) or p.get("map") != q.get("map"):
+            return None
+        # flight maps are 3:2, so a percent across is 1.5 times a percent down
+        return ((1.5 * (p["x"] - q["x"])) ** 2 + (p["y"] - q["y"]) ** 2) ** 0.5
+    rates = {}
+    for (a, b), t in timed.items():
+        d = dist(a, b)
+        if d:
+            rates.setdefault(pos[a]["map"], []).append(t["total"] / t["n"] / 60 / d)
+
+    def f(a, b):
+        for k, how in (((a, b), "timed"), ((b, a), "timed the other way")):
+            t = timed.get(k)
+            if t:
+                avg = t["total"] / t["n"]
+                return avg / 60, f"{mins(avg)}, {how} {t['n']}x"
+        d = dist(a, b)
+        r = sorted(rates.get(pos[a]["map"], [])) if d else []
+        if r:
+            m = max(0.5, d * r[len(r) // 2])
+            return m, f"not timed, rough guess ~{m:.0f} min"
+        return GUESS_MIN["fly"], "not timed"
+    return f
+
+
+def route_graph(db, key):
+    """Zone graph: {zone_lower: {"name": display, "edges": [(other_lower, kind, detail, minutes, guessed)]}}."""
+    g = {}
+    rides = {(t["from"].lower(), t["to"].lower()): t for t in ((db or {}).get("trips") or {}).values()
+             if t.get("kind") == "ride" and t.get("n")}
+
+    def ride_time(a, b, kind):
+        t = rides.get((a.lower(), b.lower())) or rides.get((b.lower(), a.lower()))
+        if not t:
+            return GUESS_MIN[kind], "not timed", True
+        avg = t["total"] / t["n"]
+        wait = (t.get("wait") or 0) / t["waitN"] if t.get("waitN") else 0
+        return (avg + wait) / 60, f"{mins(avg)}{f' + {mins(wait)} wait' if wait else ''}, timed {t['n']}x", False
+
+    def node(name):
+        k = name.lower()
+        g.setdefault(k, {"name": name, "edges": []})
+        return k
+
+    def edge(a, b, kind, detail, cost, both=True, guess=True):
+        ka, kb = node(a), node(b)
+        g[ka]["edges"].append((kb, kind, detail, cost, guess))
+        if both:
+            g[kb]["edges"].append((ka, kind, detail, cost, guess))
+
+    for r in ((db or {}).get("crossings") or {}).values():
+        a, b = r.get("fromZone"), r.get("toZone")
+        if not (a and b):
+            continue
+        spots = sorted(r.get("spots") or [], key=lambda s: (bool(s.get("ride")), -(s.get("n") or 1)))
+        s = spots[0] if spots else {}
+        if s.get("ride"):  # a boat clipping a zone's map is not a stop there; timed rides give the real ends
+            continue
+        more = f" (+{len(spots) - 1} other spot(s))" if len(spots) > 1 else ""
+        n = sum(x.get("n") or 1 for x in spots)
+        detail = (f"walked: {a} {s.get('fx')}, {s.get('fy')} -> {b} {s.get('tx')}, {s.get('ty')}"
+                  f" [{a} map {r.get('from')} / {b} map {r.get('to')}], crossed {n}x{more}")
+        edge(a, b, "walk", detail, GUESS_MIN["walk"])
+    links = load_links()
+    linked = {frozenset((l["a"].lower(), l["b"].lower())) for l in links}
+    for l in links:
+        m, how, guess = ride_time(l["a"], l["b"], "link")
+        edge(l["a"], l["b"], "link", f"{l.get('how') or 'link'}: {l['a']} <-> {l['b']}"
+             + (f" ({l['note']})" if l.get("note") else "") + f" [{how}]", m, guess=guess)
+    for (a, b), t in rides.items():
+        if frozenset((a, b)) not in linked:
+            m, how, _ = ride_time(a, b, "ride")
+            edge(t["from"], t["to"], "ride", f"boat or zeppelin: {t['from']} <-> {t['to']} [{how}]", m, guess=False)
+    fmin = flight_minutes(db, key)
+    c = ((db or {}).get("chars") or {}).get(key) or {}
+    for cont, f in (c.get("flight") or {}).items():
+        known = [n for n in (f.get("known") or []) if ", " in n]
+        for a in known:
+            for b in known:
+                za, zb = (FLIGHT_ZONE_ALIASES.get(z.lower(), z) for z in (a.rsplit(", ", 1)[1], b.rsplit(", ", 1)[1]))
+                if za.lower() != zb.lower():
+                    m, how = fmin(a, b)
+                    edge(za, zb, "fly", f"fly: {a} -> {b} ({key.split('-')[0]} knows both) [{how}]", m, both=False,
+                         guess="not timed" in how)
+    exits = list(((db or {}).get("exits") or {}).values())
+    names = sorted({v["name"] for v in g.values()} | {e.get("zone") for e in exits if e.get("zone")}
+                   | {t for e in exits for t in (e.get("toward") or {})}, key=len, reverse=True)
+    for e in exits:
+        text = e.get("text") or ""
+        z = e.get("zone")
+        if not z:
+            continue
+        node(z)
+        to = next((n for n in names if n.lower() != z.lower() and n.lower() in text.lower()), None)
+        if to:
+            edge(z, to, "exit", f"game route: {z} {e.get('x')}, {e.get('y')} [map {e.get('map')}] \"{text}\"", GUESS_MIN["walk"], both=False)
+    return g, exits
+
+
+def find_zone(g, text, soft=False):
+    t = text.lower()
+    if t in g:
+        return t
+    hits = [k for k in g if t in k]
+    if len(hits) == 1:
+        return hits[0]
+    if not hits:
+        if soft:
+            return None
+        die(f"no zone matching '{text}' in the route graph. Known: {', '.join(sorted(v['name'] for v in g.values()))}")
+    die(f"'{text}' matches several zones: {', '.join(g[k]['name'] for k in hits)}")
+
+
+def cmd_routes(args):
+    """routes [ZONE] [--to ZONE] [--char NAME] | routes link A B HOW [NOTE] | routes unlink A B:
+    zone connections from walked crossings, the game's quest-route exits, known flights and
+    hand-entered links (boats, zeppelins), and the shortest path between two zones."""
+    if args and args[0] == "link":
+        if len(args) < 4:
+            die('usage: wl.py routes link "ZONE A" "ZONE B" "HOW (boat Ratchet - Booty Bay)" ["NOTE"]')
+        links = [l for l in load_links() if {l["a"].lower(), l["b"].lower()} != {args[1].lower(), args[2].lower()}]
+        links.append({"a": args[1], "b": args[2], "how": args[3], **({"note": args[4]} if len(args) > 4 else {})})
+        save_links(links)
+        print(f"Linked {args[1]} <-> {args[2]} ({args[3]}). {len(links)} hand-entered link(s) in routes.json.")
+        return
+    if args and args[0] == "unlink":
+        if len(args) < 3:
+            die('usage: wl.py routes unlink "ZONE A" "ZONE B"')
+        links = load_links()
+        keep = [l for l in links if {l["a"].lower(), l["b"].lower()} != {args[1].lower(), args[2].lower()}]
+        save_links(keep)
+        print(f"Removed {len(links) - len(keep)} link(s).")
+        return
+    to, char, rest = None, None, []
+    i = 0
+    while i < len(args):
+        if args[i] == "--to" and i + 1 < len(args):
+            to = args[i + 1]; i += 2; continue
+        if args[i] == "--char" and i + 1 < len(args):
+            char = args[i + 1]; i += 2; continue
+        rest.append(args[i]); i += 1
+    db, _ = load_db()
+    key = resolve_char(char, db)
+    g, exits = route_graph(db, key)
+    text = " ".join(rest)
+    if to:
+        if not text:
+            die("usage: wl.py routes FROM --to TO")
+        a, b = find_zone(g, text), find_zone(g, to, soft=True)
+        if b is None:
+            print(f"# Nothing recorded for '{to}' yet: no walked crossing, game route point, known flight or link reaches it.")
+            near = [e for e in exits if (e.get("zone") or "").lower() == a]
+            for e in near:
+                print(f"- route point in {g[a]['name']} {e.get('x')}, {e.get('y')}: \"{e.get('text') or '?'}\"")
+            print("Super-track a quest whose objective is there: the game's arrow shows the zone exit, and the addon"
+                  " records it (and the crossing once walked). Then /wl sync.")
+            return
+        import heapq
+        dist, prev, pq = {a: 0.0}, {}, [(0.0, a)]
+        while pq:
+            d, k = heapq.heappop(pq)
+            if k == b:
+                break
+            if d > dist.get(k, 1e9):
+                continue
+            for o, kind, detail, cost, guess in g[k]["edges"]:
+                nd = d + cost
+                if nd < dist.get(o, 1e9):
+                    dist[o], prev[o] = nd, (k, kind, detail, cost, guess)
+                    heapq.heappush(pq, (nd, o))
+        if b not in dist:
+            print(f"# No known route from {g[a]['name']} to {g[b]['name']} yet.")
+            near = [e for e in exits if (e.get("zone") or "").lower() == a]
+            if near:
+                print(f"Game route points recorded in {g[a]['name']}:")
+                for e in near:
+                    print(f"- {e.get('x')}, {e.get('y')}: \"{e.get('text') or '?'}\" (toward {', '.join(e.get('toward') or {}) or '?'})")
+            print("Super-track a quest whose objective is in the target zone: the game's arrow routes through zone exits,"
+                  " and the addon records each one. Walked crossings are recorded too.")
+            return
+        legs, k = [], b
+        while k != a:
+            p, kind, detail, cost, guess = prev[k]
+            legs.append((g[p]["name"], g[k]["name"], kind, detail, cost, guess))
+            k = p
+        print(f"# Route {g[a]['name']} -> {g[b]['name']} ({len(legs)} leg(s); flights are {key.split('-')[0]}'s).")
+        for n, (x, y, kind, detail, _, _) in enumerate(reversed(legs), 1):
+            print(f"{n}. {x} -> {y}: {detail}")
+        total, unknown = sum(l[4] for l in legs), sum(1 for l in legs if l[5])
+        print(f"About {total:.0f} min" + (f", but {unknown} of {len(legs)} leg(s) not timed (guessed)" if unknown else ", all timed")
+              + ". Riding inside each zone isn't counted.")
+        print("Walked and game-route coordinates are safe for waypoints; hand-entered links are as good as their note.")
+        return
+    zone = find_zone(g, text) if text else None
+    crossings = [r for r in ((db or {}).get("crossings") or {}).values()
+                 if not zone or zone in ((r.get("fromZone") or "").lower(), (r.get("toZone") or "").lower())]
+    ex = [e for e in exits if not zone or (e.get("zone") or "").lower() == zone]
+    links = [l for l in load_links() if not zone or zone in (l["a"].lower(), l["b"].lower())]
+    print(f"# Zone connections{' for ' + g[zone]['name'] if zone else ''}: {len(crossings)} walked, {len(ex)} game route point(s),"
+          f" {len(links)} hand-entered. Coordinates are 0-100 on each zone's map.")
+    if crossings:
+        print("\n## Walked crossings (last spot in the old zone -> first in the new)")
+        for r in sorted(crossings, key=lambda r: (r.get("fromZone") or "", r.get("toZone") or "")):
+            for s in sorted(r.get("spots") or [], key=lambda s: -(s.get("n") or 1)):
+                print(f"- {r.get('fromZone')} {s.get('fx')}, {s.get('fy')} -> {r.get('toZone')} {s.get('tx')}, {s.get('ty')}"
+                      f"  x{s.get('n') or 1}, last {ago(s.get('t'))}{'  (passing by boat or zeppelin: not a stop, not walkable)' if s.get('ride') else ''}")
+    if ex:
+        print("\n## Game route points (from quest routing: zone exits, roads, portals)")
+        for e in sorted(ex, key=lambda e: (e.get("zone") or "", e.get("x") or 0)):
+            tw = ", ".join(sorted(e.get("toward") or {}))
+            print(f"- {e.get('zone')} {e.get('x')}, {e.get('y')} [map {e.get('map')}]: \"{e.get('text') or '?'}\""
+                  f"{' toward ' + tw if tw else ''}, seen {ago(e.get('t'))}")
+    if links:
+        print("\n## Hand-entered (routes.json)")
+        for l in links:
+            print(f"- {l['a']} <-> {l['b']}: {l.get('how')}{' (' + l['note'] + ')' if l.get('note') else ''}")
+    trips = [t for t in ((db or {}).get("trips") or {}).values()
+             if t.get("n") and (not zone or any(FLIGHT_ZONE_ALIASES.get(z, z) == zone for z in
+                                (t["from"].lower().rsplit(", ", 1)[-1], t["to"].lower().rsplit(", ", 1)[-1])))]
+    if trips:
+        print("\n## Timed flights and boats (average)")
+        for t in sorted(trips, key=lambda t: (t.get("kind"), t["from"], t["to"])):
+            spread = f" ({mins(t['min'])}-{mins(t['max'])})" if t["n"] > 1 else ""
+            wait = f", wait {mins(t['wait'] / t['waitN'])}" if t.get("waitN") else ""
+            print(f"- {'fly' if t['kind'] == 'fly' else 'boat or zeppelin'}: {t['from']} -> {t['to']}: {mins(t['total'] / t['n'])}{spread}"
+                  f"{wait}, {t['n']}x, last {ago(t.get('t'))}")
+    stats = (db or {}).get("routeStats") or {}
+    if stats and not zone:
+        print("\nRecorder: " + ", ".join(f"{k} {v}" for k, v in sorted(stats.items()))
+              + " (zone changes kept: walk, ride; dropped: flight, ghost, gap, loading, jump; exitScans = quest-route reads)")
+    if not (crossings or ex or links or trips):
+        print("Nothing recorded yet: the addon records crossings and route points as the player travels; /wl sync to read them.")
 
 
 def cmd_vendors(args):
@@ -2290,7 +2639,7 @@ def cmd_mats(args):
     db, _ = load_db()
     chars = (db or {}).get("chars") or {}
     key = None
-    if args and any(k.lower().split("-")[0] == args[0].lower() for k in chars):
+    if args and any(args[0].lower() in (k.lower(), k.lower().split("-")[0], first_name(k).lower()) for k in chars):
         key, args = resolve_char(args[0], db), args[1:]
     key = key or resolve_char(None, db)
     c = chars.get(key) or {}
@@ -2492,7 +2841,7 @@ def cmd_bags(args):
 COMMANDS = {"bags": cmd_bags, "gear": cmd_gear, "changes": cmd_changes, "mats": cmd_mats, "find": cmd_find, "status": cmd_status, "chars": cmd_chars, "done": cmd_done, "goal": cmd_goal, "show": cmd_show,
             "clear": cmd_clear, "render": lambda a: print(f"Inbox.lua: {render_inbox()} goal(s)"),
             "check": cmd_check, "setup": cmd_setup, "install": cmd_setup, "loot": cmd_loot, "chat": cmd_chat,
-            "combat": cmd_combat, "verdict": cmd_verdict, "brief": cmd_brief, "guild": cmd_guild, "talents": cmd_talents, "vendors": cmd_vendors, "flips": cmd_flips, "ah": cmd_ah, "trainers": cmd_trainers, "nodes": cmd_nodes, "quests": cmd_quests, "runs": cmd_runs,
+            "combat": cmd_combat, "verdict": cmd_verdict, "brief": cmd_brief, "guild": cmd_guild, "talents": cmd_talents, "vendors": cmd_vendors, "flips": cmd_flips, "ah": cmd_ah, "trainers": cmd_trainers, "nodes": cmd_nodes, "routes": cmd_routes, "quests": cmd_quests, "runs": cmd_runs,
             "prompt": lambda a: print(coach_prompt(), end="")}
 
 if __name__ == "__main__":

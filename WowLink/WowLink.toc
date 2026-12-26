@@ -11,4 +11,5 @@
 Inbox.lua
 Core.lua
 Tracker.lua
+Nodes.lua
 Chat.lua

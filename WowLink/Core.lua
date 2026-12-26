@@ -182,6 +182,62 @@ local function ReadQuestLog()
 	return out
 end
 
+-- Reputation: { name, id, standing (1 Hated .. 8 Exalted), cur, max, total, cat }. Factions under a
+-- collapsed header aren't listed by the client; those keep the last values seen.
+WL.STANDINGS = { "Hated", "Hostile", "Unfriendly", "Neutral", "Friendly", "Honored", "Revered", "Exalted" }
+
+local function ReadReps(old)
+	local out, seen, header = {}, {}, nil
+	local function add(name, id, standing, low, high, value, cat)
+		if not (name and standing and value) or seen[name] then return end
+		seen[name] = true
+		out[#out + 1] = { name = name, id = id, standing = standing, total = value, cat = cat,
+			cur = value - (low or 0), max = (high or 0) - (low or 0) }
+	end
+	local CR = C_Reputation
+	if CR and CR.GetNumFactions and CR.GetFactionDataByIndex then
+		for i = 1, CR.GetNumFactions() or 0 do
+			local f = CR.GetFactionDataByIndex(i)
+			if f then
+				if not f.isHeader or f.isHeaderWithRep then
+					add(f.name, f.factionID, f.reaction, f.currentReactionThreshold, f.nextReactionThreshold, f.currentStanding, header)
+				end
+				if f.isHeader then header = f.name end
+			end
+		end
+	elseif GetNumFactions and GetFactionInfo then
+		for i = 1, GetNumFactions() do
+			local name, _, standing, low, high, value, _, _, isHeader, _, hasRep, _, _, id = GetFactionInfo(i)
+			if not isHeader or hasRep then add(name, id, standing, low, high, value, header) end
+			if isHeader then header = name end
+		end
+	end
+	for _, r in ipairs(old or {}) do
+		if not seen[r.name] then
+			local f = r.id and CR and CR.GetFactionDataByID and CR.GetFactionDataByID(r.id)
+			if f and f.reaction then
+				add(r.name, r.id, f.reaction, f.currentReactionThreshold, f.nextReactionThreshold, f.currentStanding, r.cat)
+			else
+				out[#out + 1] = r
+			end
+		end
+	end
+	return #out > 0 and out or old
+end
+
+-- True once the faction is at the standing (a name such as "Honored") or better.
+function WL:RepMet(faction, standing)
+	local want = 5
+	for i, n in ipairs(self.STANDINGS) do
+		if n:lower() == tostring(standing or "Friendly"):lower() then want = i end
+	end
+	local ok, reps = pcall(ReadReps, self.char and self.char.snapshot and self.char.snapshot.reps)
+	for _, r in ipairs(ok and reps or {}) do
+		if r.name:lower() == faction:lower() then return r.standing >= want end
+	end
+	return false
+end
+
 local function ReadSkills()
 	local out = {}
 	local SI = C_SkillInfo
@@ -456,6 +512,7 @@ local function ReadTaxi()
 				if n.name then
 					local pos = n.position
 					nodes[#nodes + 1] = { name = n.name, known = not (S and n.state == S.Unreachable),
+						slot = n.slotIndex, current = S and n.state == S.Current or false,
 						x = pos and pos.x, y = pos and pos.y }
 				end
 			end
@@ -466,7 +523,8 @@ local function ReadTaxi()
 			local t = TaxiNodeGetType and TaxiNodeGetType(i)
 			local x, y
 			if TaxiNodePosition then x, y = TaxiNodePosition(i) end
-			nodes[#nodes + 1] = { name = TaxiNodeName(i), known = (t == "CURRENT" or t == "REACHABLE" or t == nil), x = x, y = y }
+			nodes[#nodes + 1] = { name = TaxiNodeName(i), known = (t == "CURRENT" or t == "REACHABLE" or t == nil), x = x, y = y,
+				slot = i, current = t == "CURRENT" }
 		end
 	end
 	return nodes
@@ -476,6 +534,7 @@ function WL:SaveFlightPaths()
 	if not self.char then return end
 	local ok, nodes = pcall(ReadTaxi)
 	if not ok or #nodes == 0 then return end
+	self.taxiNodes = nodes -- names for the flight timer
 	local cont = ContinentName()
 	self.char.flight = self.char.flight or {}
 	local old = self.char.flight[cont]
@@ -1146,6 +1205,266 @@ function WL:GatherDone(unit, a2)
 	end
 	rec.spots[#rec.spots + 1] = { x = x, y = y, n = 1, t = time(), by = self.key,
 		sub = GetSubZoneText and GetSubZoneText() ~= "" and GetSubZoneText() or nil }
+	if self.ShowNodes then pcall(self.ShowNodes, self) end -- the new spot goes on the map right away
+end
+
+-- Zone connections, for route planning. Two sources, both account-wide and read only:
+--  * crossings: where the player walked (or rode) from one zone into another: the last position in
+--    the old zone and the first in the new one. Flights, loading screens, ghost runs and jumps
+--    (graveyard release) are left out, so a crossing is a real passable border. Compared on every
+--    position sample, not only on the zone event: the map can change just before or after it fires.
+--    Standing still while the zone changes, or changing continent, is a boat or zeppelin (ride).
+--    WowLinkDB.routeStats counts what was recorded or dropped, and why.
+--  * exits: the game's own route points. On the modern client a quest whose objective is in another
+--    zone gets a routed "next waypoint" (a zone exit, road or portal) with a label; the addon reads
+--    it for every quest in the log on each zone change, on super-tracking a quest, and every 30 s
+--    (the client may route only the super-tracked quest).
+local ZONE_TYPE = (Enum and Enum.UIMapType and Enum.UIMapType.Zone) or 3
+local CROSS_MAX_GAP = 6     -- seconds between the last sample in the old zone and the zone change
+local CROSS_MAX_YARDS = 150 -- farther than this in one sample is a teleport, not a walk
+local POS_TICK = 2
+
+local function Now() return (GetTime and GetTime()) or time() end
+
+-- The zone (not cave, building or floor) a map belongs to.
+local function ZoneMapOf(mapID)
+	local id = mapID
+	for _ = 1, 8 do
+		local mi = MapInfo(id)
+		if not mi then return nil end
+		if mi.mapType == ZONE_TYPE then return id, mi.name end
+		if mi.mapType and mi.mapType < ZONE_TYPE then return nil end -- continent or world: no zone
+		id = mi.parentMapID
+	end
+end
+
+local function Round1(v) return math.floor(v * 1000 + 0.5) / 10 end
+
+-- The player's zone map and 0-100 position on it, or nil (instances, no position).
+local function ZonePosition()
+	if IsInInstance then
+		local inside = IsInInstance()
+		if inside then return nil end
+	end
+	local best = C_Map and C_Map.GetBestMapForUnit and C_Map.GetBestMapForUnit("player")
+	local zone, name = ZoneMapOf(best)
+	if not zone or not C_Map.GetPlayerMapPosition then return nil end
+	local ok, pos = pcall(C_Map.GetPlayerMapPosition, zone, "player")
+	if not ok or not pos then return nil end
+	local x, y = pos:GetXY()
+	if not x or not y or (x == 0 and y == 0) then return nil end
+	local okS, still = pcall(function() return GetUnitSpeed("player") == 0 end)
+	return { map = zone, still = okS and still or false, zone = name, x = x, y = y, t = Now(),
+		taxi = UnitOnTaxi and UnitOnTaxi("player") and true or false,
+		ghost = UnitIsDeadOrGhost and UnitIsDeadOrGhost("player") and true or false }
+end
+
+-- Yards between two zone positions, or nil when the client can't convert to world coordinates;
+-- the second value is true when they're on different continents.
+local function Yards(a, b)
+	if not (C_Map and C_Map.GetWorldPosFromMapPos and CreateVector2D) then return nil end
+	local ok1, i1, w1 = pcall(C_Map.GetWorldPosFromMapPos, a.map, CreateVector2D(a.x, a.y))
+	local ok2, i2, w2 = pcall(C_Map.GetWorldPosFromMapPos, b.map, CreateVector2D(b.x, b.y))
+	if not (ok1 and ok2 and w1 and w2) then return nil end
+	if i1 ~= i2 then return nil, true end
+	local x1, y1 = w1:GetXY()
+	local x2, y2 = w2:GetXY()
+	return math.sqrt((x1 - x2) ^ 2 + (y1 - y2) ^ 2)
+end
+
+local function RouteStat(what)
+	WowLinkDB.routeStats = WowLinkDB.routeStats or {}
+	WowLinkDB.routeStats[what] = (WowLinkDB.routeStats[what] or 0) + 1
+end
+
+-- Runs every 2 s and on zone changes; a different zone than last time is a crossing.
+function WL:SamplePosition()
+	local a, b = self.lastPos, ZonePosition()
+	if not b then return end
+	self.lastPos = b
+	if not a or a.map == b.map then return end
+	if a.taxi or b.taxi then return RouteStat("flight") end
+	if a.ghost ~= b.ghost then return RouteStat("ghost") end
+	if b.t - a.t > CROSS_MAX_GAP then return RouteStat("gap") end
+	if self.worldEnteredAt and Now() - self.worldEnteredAt < 5 then return RouteStat("loading") end
+	local yards, otherContinent = Yards(a, b)
+	if yards and yards > CROSS_MAX_YARDS then return RouteStat("jump") end
+	-- a lift (Thunder Bluff, Undercity) goes straight up: no distance, and still a way on foot
+	local ride = otherContinent or (a.still and b.still and (yards or 99) > 6) or nil
+	RouteStat(ride and "ride" or "walk")
+	WowLinkDB.crossings = WowLinkDB.crossings or {}
+	local key = a.map .. ">" .. b.map
+	local rec = WowLinkDB.crossings[key]
+	if not rec then
+		rec = { from = a.map, fromZone = a.zone, to = b.map, toZone = b.zone, spots = {} }
+		WowLinkDB.crossings[key] = rec
+	end
+	local fx, fy, tx, ty = Round1(a.x), Round1(a.y), Round1(b.x), Round1(b.y)
+	for _, s in ipairs(rec.spots) do
+		if math.abs(s.fx - fx) < 2 and math.abs(s.fy - fy) < 2 then
+			s.n = (s.n or 1) + 1; s.t = time()
+			if not ride then s.ride = nil end -- walked at least once: passable on foot
+			return
+		end
+	end
+	rec.spots[#rec.spots + 1] = { fx = fx, fy = fy, tx = tx, ty = ty, n = 1, t = time(), by = self.key, ride = ride }
+end
+
+-- Travel times, account-wide in WowLinkDB.trips: how long flights take between two flight points,
+-- and boats or zeppelins between two zones (carried along while standing still), with the wait at
+-- the dock. Real times only: flight paths wind, so distance says little. A trip under way is saved
+-- (flying, riding), so a /reload in the air doesn't lose it. Records only; the hooks run after the
+-- game's own functions and never call them.
+local RIDE_IDLE_TICKS = 30 -- a minute without being carried: the ride is over
+
+local function SaveTrip(kind, from, to, secs, by, wait, fromPos, toPos)
+	WowLinkDB.trips = WowLinkDB.trips or {}
+	local key = kind .. ":" .. from .. ">" .. to
+	local r = WowLinkDB.trips[key]
+	if not r then
+		r = { kind = kind, from = from, to = to, n = 0, total = 0 }
+		WowLinkDB.trips[key] = r
+	end
+	r.n, r.total = r.n + 1, r.total + secs
+	r.min, r.max = math.min(r.min or secs, secs), math.max(r.max or secs, secs)
+	r.t, r.by = time(), by
+	r.fromPos, r.toPos = fromPos or r.fromPos, toPos or r.toPos
+	if wait then r.waitN, r.wait = (r.waitN or 0) + 1, (r.wait or 0) + wait end
+	RouteStat(kind == "fly" and "timedFlights" or "timedRides")
+	WL:Log(("%s: %s to %s in %d:%02d"):format(kind == "fly" and "Flew" or "Boat or zeppelin", from, to,
+		math.floor(secs / 60), secs % 60))
+end
+
+local function PlaceName()
+	local sub, zone = GetSubZoneText() or "", GetZoneText() or "?"
+	return (sub ~= "" and sub ~= zone) and (sub .. ", " .. zone) or zone
+end
+
+function WL:HookTaxi()
+	if self.taxiHooked or not hooksecurefunc then return end
+	self.taxiHooked = true
+	if TakeTaxiNode then
+		pcall(hooksecurefunc, "TakeTaxiNode", function(slot)
+			local pick = { t = time() }
+			for _, n in ipairs(WL.taxiNodes or {}) do
+				if n.current then pick.from = n.name end
+				if n.slot == slot then pick.to = n.name end
+			end
+			WL.taxiPick = pick
+		end)
+	end
+	if TaxiRequestEarlyLanding then
+		pcall(hooksecurefunc, "TaxiRequestEarlyLanding", function()
+			if WowLinkDB.flying then WowLinkDB.flying.partial = true end
+		end)
+	end
+end
+
+function WL:TrackFlight(now, taxi)
+	local f = WowLinkDB.flying
+	if f and (f.by ~= self.key or now - f.seen > 90) then f = nil; WowLinkDB.flying = nil end
+	if taxi then
+		if not f then
+			local k = self.taxiPick
+			if not (k and now - k.t <= 15) then k = nil end
+			-- no takeoff seen (the addon loaded in mid-air): the time would be too short
+			f = { by = self.key, start = now, partial = not (k or (self.groundTicks or 0) >= 3) or nil,
+				from = k and k.from or PlaceName(), to = k and k.to }
+			WowLinkDB.flying = f
+		end
+		f.seen, self.taxiPick, self.groundTicks = now, nil, 0
+		return
+	end
+	if self.worldEnteredAt and Now() - self.worldEnteredAt < 5 then return end -- not settled after loading
+	self.groundTicks = (self.groundTicks or 0) + 1
+	if not f then return end
+	WowLinkDB.flying = nil
+	if f.partial or now - f.start < 10 then return end
+	SaveTrip("fly", f.from, f.to or PlaceName(), now - f.start, self.key)
+end
+
+function WL:TrackRide(now, taxi)
+	local a, b = self.tripPos, ZonePosition()
+	self.tripPos = b
+	local r = WowLinkDB.riding
+	if r and (r.by ~= self.key or now - r.seen > 600) then r = nil; WowLinkDB.riding = nil end
+	if not b then return end -- open sea or an instance: no position
+	if taxi or b.ghost or not b.still then self.movedAt = now end
+	local carried = false
+	if a and not taxi and not b.ghost and a.still and b.still and b.t - a.t <= CROSS_MAX_GAP then
+		local yards, otherContinent = Yards(a, b)
+		if yards then carried = yards > 3 and yards <= CROSS_MAX_YARDS
+		else carried = otherContinent or a.map ~= b.map or a.x ~= b.x or a.y ~= b.y end
+	end
+	if carried then
+		if not r then
+			r = { by = self.key, start = now - POS_TICK, zone = a.zone, map = a.map, x = Round1(a.x), y = Round1(a.y) }
+			local wait = self.movedAt and r.start - self.movedAt
+			if wait and wait >= 0 and wait <= 900 then r.wait = wait end
+			WowLinkDB.riding = r
+		end
+		r.seen, r.idle = now, 0
+		r.toZone, r.toMap, r.tx, r.ty = b.zone, b.map, Round1(b.x), Round1(b.y)
+	elseif r then
+		r.idle = (r.idle or 0) + 1
+		if r.idle < RIDE_IDLE_TICKS and not taxi then return end
+		WowLinkDB.riding = nil
+		if r.map ~= r.toMap and r.seen - r.start >= 20 then
+			SaveTrip("ride", r.zone, r.toZone, r.seen - r.start, self.key, r.wait,
+				{ map = r.map, x = r.x, y = r.y }, { map = r.toMap, x = r.tx, y = r.ty })
+		end
+	end
+end
+
+function WL:TrackTrip()
+	local now = time()
+	local taxi = UnitOnTaxi and UnitOnTaxi("player") and true or false
+	self:TrackFlight(now, taxi)
+	self:TrackRide(now, taxi)
+end
+
+function WL:SampleExits()
+	if not (C_QuestLog and C_QuestLog.GetNextWaypoint) then return end
+	local here = ZonePosition()
+	if not here then return end
+	WowLinkDB.exits = WowLinkDB.exits or {}
+	RouteStat("exitScans")
+	for _, q in ipairs(ReadQuestLog()) do
+		local ok, map, x, y = pcall(C_QuestLog.GetNextWaypoint, q.id)
+		if ok and map and map > 0 and x and y and x > 0 then
+			local zone, zname = ZoneMapOf(map)
+			zone = zone or map
+			zname = zname or (MapInfo(map) or {}).name
+			local text = C_QuestLog.GetNextWaypointText and C_QuestLog.GetNextWaypointText(q.id) or nil
+			local target = GetQuestUiMapID and GetQuestUiMapID(q.id, true)
+			local tname = target and target > 0 and (MapInfo(target) or {}).name or nil
+			local rx, ry = Round1(x), Round1(y)
+			local key = map .. ":" .. math.floor(rx + 0.5) .. ":" .. math.floor(ry + 0.5)
+			local rec = WowLinkDB.exits[key]
+			if not rec then
+				rec = { map = map, zone = zname, x = rx, y = ry, toward = {} }
+				WowLinkDB.exits[key] = rec
+			end
+			if text and text ~= "" then rec.text = text end
+			rec.from = here.zone
+			if tname then rec.toward[tname] = true end
+			rec.t, rec.by = time(), self.key
+		end
+	end
+end
+
+function WL:StartRouteWatch()
+	if self.routeTicker or not (C_Timer and C_Timer.NewTicker) then return end
+	local n = 0
+	pcall(WL.HookTaxi, WL)
+	self.routeTicker = C_Timer.NewTicker(POS_TICK, function()
+		pcall(WL.SamplePosition, WL)
+		pcall(WL.TrackTrip, WL)
+		n = n + 1
+		if n % 15 == 0 then pcall(WL.SampleExits, WL) end -- every 30 s
+	end)
+	pcall(WL.SamplePosition, WL)
+	pcall(WL.SampleExits, WL)
 end
 
 -- Quest givers and turn-ins: who the player talked to, and where they stood, when a quest was
@@ -1355,8 +1674,10 @@ function WL:Snapshot()
 	local s = {}
 	s.t = time()
 	s.name = UnitName("player")
+	s.surname = self.surname
 	s.realm = GetRealmName()
 	s.level = UnitLevel("player")
+	if GetMaxPlayerLevel then s.maxLevel = GetMaxPlayerLevel() end
 	s.class = UnitClass("player")
 	s.race = UnitRace("player")
 	s.sex = ({ "unknown", "male", "female" })[UnitSex("player") or 1]
@@ -1380,6 +1701,8 @@ function WL:Snapshot()
 	local function safe(fn) local ok, v = pcall(fn); if ok then return v end; return nil end
 	s.quests = safe(ReadQuestLog)
 	s.skills = safe(ReadSkills)
+	local oldReps = self.char.snapshot and self.char.snapshot.reps
+	s.reps = safe(function() return ReadReps(oldReps) end) or oldReps
 	if WL.skillInfoKeys then s.skillInfoKeys = WL.skillInfoKeys end
 	s.skillInfoRaw = WL.skillInfoRaw
 	local hasWeapons = false
@@ -1492,16 +1815,37 @@ end
 -- Goal
 ------------------------------------------------------------------------
 
--- Find this character's entry in a table keyed "Name-Realm" or "Name".
+-- Forever's unique names have a surname ("Toastee Zero") that UnitName leaves out, so alts can share
+-- a first name. Elsewhere this returns nil (UnitNameUnmodified's second value is a realm there).
+local function PlayerSurname()
+	if not (RegionalUniqueNamesEnabled and UnitNameUnmodified) then return nil end
+	local ok, on = pcall(RegionalUniqueNamesEnabled)
+	if not (ok and on) then return nil end
+	local ok2, _, surname = pcall(UnitNameUnmodified, "player")
+	if ok2 and type(surname) == "string" and surname ~= "" then return surname end
+end
+
+-- Does another known character share this one's first name?
+function WL:SharesFirstName()
+	local lname = (UnitName("player") or ""):lower()
+	for k in pairs(WowLinkDB and WowLinkDB.chars or {}) do
+		if k ~= self.key and k:lower():match("^[^%s-]+") == lname then return true end
+	end
+	return false
+end
+
+-- Find this character's entry in a table keyed "Name Surname", "Name-Realm" or "Name".
 function WL:MyEntry(t)
 	if type(t) ~= "table" or not self.key then return nil end
 	if t[self.key] then return t[self.key] end
 	local lkey, lname = self.key:lower(), (UnitName("player") or ""):lower()
 	for k, v in pairs(t) do
-		if type(k) == "string" then
-			local lk = k:lower()
-			if lk == lkey or lk == lname or lk:match("^[^-]+") == lname then return v end
-		end
+		if type(k) == "string" and k:lower() == lkey then return v end
+	end
+	-- a bare first name could mean any of several alts: only take it when there's just one
+	if self.surname and self:SharesFirstName() then return nil end
+	for k, v in pairs(t) do
+		if type(k) == "string" and k:lower():match("^[^-]+") == lname then return v end
 	end
 end
 
@@ -1611,7 +1955,7 @@ function WL:UpdateAutoWatch()
 	self.watchingCombat = want and true or false
 end
 
--- c = { level, quest, questInLog, item, count, money, zone, skill, rank, flight }; all given must hold.
+-- c = { level, quest, questInLog, item, count, money, zone, skill, rank, flight, rep, standing }; all given must hold.
 function WL:CheckMet(c)
 	if type(c) ~= "table" then return false end
 	if c.level and UnitLevel("player") < c.level then return false end
@@ -1621,6 +1965,7 @@ function WL:CheckMet(c)
 	if c.money and GetMoney() < c.money then return false end
 	if c.skill and SkillRank(c.skill) < (c.rank or 1) then return false end
 	if c.flight and not self:KnowsFlight(c.flight) then return false end
+	if c.rep and not self:RepMet(c.rep, c.standing) then return false end
 	if c.zone then
 		if type(c.zone) == "number" then
 			local id, hit = (PlayerMap()), false
@@ -1818,9 +2163,10 @@ end
 
 function WL:Sync(force)
 	if InCombatLockdown() then Print("Can't sync in combat."); return end
-	-- A reload mid-flight loses the game's land-early button, so wait until landed unless forced.
-	if not force and UnitOnTaxi and UnitOnTaxi("player") then
-		Print("You're on a flight: a reload now hides the land-early button. /wl sync! reloads anyway.")
+	-- A reload mid-flight loses the game's land-early button, so wait until landed unless forced
+	-- or the player has turned this off (/wl flightsync).
+	if not force and not WowLinkDB.flightSync and UnitOnTaxi and UnitOnTaxi("player") then
+		Print("You're on a flight: a reload now hides the land-early button. /wl sync! reloads anyway; /wl flightsync turns this check off.")
 		return
 	end
 	self:Snapshot()
@@ -1836,7 +2182,7 @@ WL.eventFrame = ev
 local function Reg(e) pcall(ev.RegisterEvent, ev, e) end
 for _, e in ipairs({ "ADDON_LOADED", "PLAYER_LOGIN", "PLAYER_LOGOUT", "QUEST_LOG_UPDATE", "QUEST_TURNED_IN",
 	"QUEST_ACCEPTED", "PLAYER_LEVEL_UP", "BAG_UPDATE_DELAYED", "PLAYER_MONEY", "ZONE_CHANGED_NEW_AREA",
-	"ZONE_CHANGED", "SKILL_LINES_CHANGED", "PLAYER_DEAD", "CHAT_MSG_LOOT", "BANKFRAME_OPENED",
+	"ZONE_CHANGED", "UPDATE_FACTION", "SKILL_LINES_CHANGED", "PLAYER_DEAD", "CHAT_MSG_LOOT", "BANKFRAME_OPENED",
 	"BANKFRAME_CLOSED", "PLAYERBANKSLOTS_CHANGED", "PLAYERBANKBAGSLOTS_CHANGED", "TAXIMAP_OPENED", "TRADE_SKILL_SHOW", "TRADE_SKILL_UPDATE",
 	"TRADE_SKILL_LIST_UPDATE", "GUILD_ROSTER_UPDATE", "MAIL_SHOW", "MAIL_INBOX_UPDATE", "MAIL_CLOSED",
 	"MERCHANT_SHOW", "MERCHANT_UPDATE", "MERCHANT_CLOSED", "PLAYER_UPDATE_RESTING", "PLAYER_CAMPING",
@@ -1844,11 +2190,18 @@ for _, e in ipairs({ "ADDON_LOADED", "PLAYER_LOGIN", "PLAYER_LOGOUT", "QUEST_LOG
 	"AUCTION_HOUSE_SHOW", "AUCTION_HOUSE_CLOSED", "REPLICATE_ITEM_LIST_UPDATE", "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED",
 	"AUCTION_HOUSE_BROWSE_RESULTS_ADDED", "COMMODITY_SEARCH_RESULTS_UPDATED", "ITEM_SEARCH_RESULTS_UPDATED",
 	"AUCTION_ITEM_LIST_UPDATE", "QUEST_DETAIL", "QUEST_PROGRESS", "QUEST_COMPLETE", "QUEST_GREETING",
-	"GOSSIP_SHOW", "PLAYER_ENTERING_WORLD", "ENCOUNTER_END" }) do Reg(e) end
+	"GOSSIP_SHOW", "PLAYER_ENTERING_WORLD", "ENCOUNTER_END", "SUPER_TRACKING_CHANGED" }) do Reg(e) end
 
 ev:SetScript("OnEvent", function(_, event, a1, a2, a3, a4, a5)
 	if event == "PLAYER_ENTERING_WORLD" then
+		WL.worldEnteredAt = Now()
+		WL.lastPos, WL.tripPos = nil, nil -- a loading screen breaks the walk
+		if a1 and WowLinkDB then WowLinkDB.flying, WowLinkDB.riding = nil, nil end -- a fresh login, not a reload
 		pcall(WL.CheckInstance, WL)
+		return
+	elseif event == "SUPER_TRACKING_CHANGED" then
+		-- the game routes the super-tracked quest: read its zone exit right away
+		C_Timer.After(1, function() pcall(WL.SampleExits, WL) end)
 		return
 	elseif event == "ENCOUNTER_END" then
 		pcall(WL.EncounterEnd, WL, a1, a2, a3, a4, a5)
@@ -1888,10 +2241,16 @@ ev:SetScript("OnEvent", function(_, event, a1, a2, a3, a4, a5)
 		local name = UnitName("player")
 		local realm = GetNormalizedRealmName and GetNormalizedRealmName()
 		if not realm or realm == "" then realm = ((GetRealmName and GetRealmName()) or ""):gsub("%s", "") end
-		WL.key = (realm ~= "" and (name .. "-" .. realm)) or name
-		for _, old in ipairs({ name .. "-", name }) do -- migrate keys from earlier versions
-			if old ~= WL.key and WowLinkDB.chars[old] and not WowLinkDB.chars[WL.key] then
-				WowLinkDB.chars[WL.key], WowLinkDB.chars[old] = WowLinkDB.chars[old], nil
+		WL.surname = PlayerSurname()
+		local full = WL.surname and (name .. " " .. WL.surname) or name
+		WL.key = (realm ~= "" and (full .. "-" .. realm)) or full
+		for _, old in ipairs({ name .. "-" .. realm, name .. "-", name }) do -- migrate keys from earlier versions
+			local rec = WowLinkDB.chars[old]
+			-- a first-name record may belong to an alt with the same first name: the class has to match
+			local class = type(rec) == "table" and type(rec.snapshot) == "table" and rec.snapshot.class
+			local mine = not WL.surname or not class or class == UnitClass("player")
+			if old ~= WL.key and rec and mine and not WowLinkDB.chars[WL.key] then
+				WowLinkDB.chars[WL.key], WowLinkDB.chars[old] = rec, nil
 			end
 		end
 		WowLinkDB.chars[WL.key] = WowLinkDB.chars[WL.key] or {}
@@ -1915,6 +2274,8 @@ ev:SetScript("OnEvent", function(_, event, a1, a2, a3, a4, a5)
 		WL:ApplyLogging()
 		RequestGuildRoster()
 		if WL.InitUI then WL:InitUI() end
+		pcall(WL.StartRouteWatch, WL)
+		if WL.ShowNodes then pcall(WL.ShowNodes, WL) end
 		if not WL.goal then
 			Print("No goal yet for " .. WL.key .. ". Type |cffffd100/wl copy|r to ask your AI for one.")
 		end
@@ -2019,6 +2380,8 @@ ev:SetScript("OnEvent", function(_, event, a1, a2, a3, a4, a5)
 	elseif event == "ZONE_CHANGED_NEW_AREA" then
 		local z = GetZoneText()
 		if z and z ~= "" and z ~= WL.lastZone then WL.lastZone = z; WL:Log("Entered " .. z) end
+		pcall(WL.SamplePosition, WL)
+		C_Timer.After(1, function() pcall(WL.SampleExits, WL) end)
 		pcall(WL.CheckInstance, WL)
 	elseif event == "BAG_UPDATE_DELAYED" and WL.bankOpen then
 		WL:SaveBank() -- items moved between bags and bank bags
@@ -2171,6 +2534,8 @@ local HELP = {
 	"|cffffd100/wl automode|r - toggle auto switching: combat shows the quest goal; resting (inn or city) or a crafting profession window the craft goal",
 	"|cffffd100/wl way|r - set the waypoint for the current step",
 	"|cffffd100/wl gear|r - your AI's recommended gear sets: what's worn, and where the rest is",
+	"|cffffd100/wl nodes|r - toggle known mining spots on the world map and minimap (|cffffd100/wl nodes herbs|r for herbs)",
+	"|cffffd100/wl flightsync|r - toggle syncing during flights (a reload hides the land-early button)",
 	"|cffffd100/wl autoway|r - toggle setting waypoints automatically",
 	"|cffffd100/wl tomtom|r - use TomTom's arrow when installed (on by default) or the game's map pin",
 	"|cffffd100/wl chatlog|r, |cffffd100/wl combatlog|r - toggle the game's own chat / combat logging to disk",
@@ -2205,6 +2570,8 @@ SlashCmdList.WOWLINK = function(msg)
 		WowLinkDB.autoMode = (WowLinkDB.autoMode == false)
 		WL:UpdateAutoWatch()
 		Print("Auto mode " .. (WowLinkDB.autoMode and "on: combat shows your quest goal; resting (inn or city) or opening a crafting profession shows your craft goal" or "off") .. ".")
+	elseif cmd == "nodes" then
+		if WL.NodesCommand then Print(WL:NodesCommand(rest:lower())) end
 	elseif cmd == "gear" then
 		WL:PrintGear()
 	elseif cmd == "way" then
@@ -2221,6 +2588,9 @@ SlashCmdList.WOWLINK = function(msg)
 			Print("TomTom arrow " .. (WowLinkDB.tomtom and "on" or "off (using the game's map pin)") .. ".")
 			WL.lastWaypoint = nil; WL:ClearWaypoint(); WL:Refresh(true)
 		end
+	elseif cmd == "flightsync" then
+		WowLinkDB.flightSync = not WowLinkDB.flightSync
+		Print("Sync during flights: " .. (WowLinkDB.flightSync and "on (a reload hides the land-early button)." or "off, waits for landing."))
 	elseif cmd == "autoway" then
 		WowLinkDB.autoWaypoint = (WowLinkDB.autoWaypoint == false)
 		Print("Auto waypoints " .. (WowLinkDB.autoWaypoint and "on" or "off") .. ".")

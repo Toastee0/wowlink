@@ -1,0 +1,219 @@
+"""Full names (alts that share a first name) and the spin bridge, end to end: the real addon files in
+Lua 5.1 against harness.py's stubs, SavedVariables written the way WoW does, and the real wl.py and bridge.py.
+
+  python tests/test_bridge.py            (uses a temp WoW dir; never touches the real install)
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import lupa.lua51 as lupa
+
+from harness import ADDON, ROOT, STUBS
+
+LUA_FILES = ("Inbox.lua", "Core.lua", "Tracker.lua", "Nodes.lua", "Chat.lua")
+
+
+class World:
+    def __init__(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="wowlink-bridge-"))
+        self.sv = self.tmp / "WTF" / "Account" / "TEST" / "SavedVariables" / "WowLink.lua"
+        self.sv.parent.mkdir(parents=True)
+        (self.tmp / "Logs").mkdir()
+        self.proj, self.box = self.tmp / "proj", self.tmp / "bridge"
+        shutil.copytree(ADDON, self.proj / "WowLink")
+        (self.proj / "WowLink" / "Inbox.lua").write_text("WowLink_Inbox = {}\n", encoding="utf-8")
+        (self.proj / "tools").mkdir()
+        for f in ("wl.py", "bridge.py"):
+            shutil.copy(ROOT / "tools" / f, self.proj / "tools" / f)
+        self.goals = self.proj / "goals"
+        self.env = dict(os.environ, WOWLINK_WOW_DIR=str(self.tmp), WOWLINK_SNAPSHOTS=str(self.tmp / "snapshots"),
+                        WOWLINK_BRIDGE=str(self.box), PYTHONIOENCODING="utf-8")
+
+    def tool(self, script, *args, ok=True, stdin=None):
+        r = subprocess.run([sys.executable, str(self.proj / "tools" / script), *args], capture_output=True, text=True,
+                           encoding="utf-8", env=self.env, input=stdin)
+        assert (r.returncode == 0) == ok, f"{script} {args}: {r.stdout}{r.stderr}"
+        return r.stdout + r.stderr
+
+    def login(self, name, surname, cls, level, before="", saved=True):
+        """A play session: load the addon with the saved data and current Inbox.lua."""
+        lua = lupa.LuaRuntime(unpack_returned_tuples=True)
+        lua.execute(STUBS)
+        lua.execute(f'''
+          UnitName = function() return "{name}" end
+          UnitClass = function() return "{cls}", "{cls.upper()}" end
+          GetRealmName = function() return "" end
+          GetNormalizedRealmName = function() return nil end
+          GetMaxPlayerLevel = function() return 60 end
+          STATE.level = {level}''')
+        if surname:
+            lua.execute(f'''RegionalUniqueNamesEnabled = function() return true end
+              UnitNameUnmodified = function() return "{name}", "{surname}" end''')
+        if self.sv.exists():
+            lua.execute(self.sv.read_text(encoding="utf-8"))
+        for f in LUA_FILES:
+            lua.execute((self.proj / "WowLink" / f).read_text(encoding="utf-8"))
+        g = lua.globals()
+        g.FIRE("ADDON_LOADED", "WowLink")
+        g.FIRE("PLAYER_LOGIN")
+        self.g, self.lua = g, lua
+        if saved:
+            self.logout()
+        return g
+
+    def logout(self):
+        self.g.WowLink.Evaluate(self.g.WowLink)
+        self.lua.execute("local n = time and time() or 0")
+        self.g.WowLink.Snapshot(self.g.WowLink)
+        self.sv.write_text(self.g.SERIALIZE("WowLinkDB", self.g.WowLinkDB), encoding="utf-8")
+
+    def spin(self, sid, char, kind, **f):
+        self.box.mkdir(exist_ok=True)
+        with open(self.box / "spinlog.txt", "a", encoding="utf-8", newline="") as fh:
+            fh.write(json.dumps({"v": 1, "id": sid, "character": char, "type": kind, **f}) + "\n")
+
+    def bridge(self):
+        """One pass; returns the new results as (id, status, line)."""
+        res = self.box / "spinquestresults.txt"
+        n = len(res.read_text(encoding="utf-8").splitlines()) if res.exists() else 0
+        self.tool("bridge.py", "--once")
+        lines = res.read_text(encoding="utf-8").splitlines() if res.exists() else []
+        out = [json.loads(x) for x in lines[n:]]
+        return [(r["id"], r["status"]) for r in out], out
+
+    def goal(self, key):
+        return json.loads((self.goals / f"{key}.json").read_text(encoding="utf-8"))
+
+
+def goal_json(title, *steps):
+    return json.dumps({"title": title, "steps": [s if isinstance(s, dict) else {"text": s} for s in steps]})
+
+
+def names():
+    w = World()
+    # an existing player, keyed by first name before surnames were read
+    w.login("Toastee", None, "Warrior", 49)
+    w.tool("wl.py", "goal", "Toastee", "-", stdin=goal_json("Pirates", "Hats", "Head"))
+    w.tool("wl.py", "goal", "Toastee", "-", "--slot", "craft", stdin=goal_json("Steel", "Smelt"))
+    w.tool("wl.py", "verdict", "Toastee", "4680", "Vendor: weak")
+    g = w.login("Toastee", "Zero", "Warrior", 50)
+    assert list(g.WowLinkDB.chars.keys()) == ["Toastee Zero"], "the record moves to the full name"
+    assert g.WowLink.goal.title == "Pirates", "a goal still filed under the first name shows"
+    out = w.tool("wl.py", "status", "Toastee")
+    assert "# Toastee Zero: level 50" in out and "Pirates" in out, out
+    assert {p.name for p in w.goals.glob("*.json")} == {"Toastee Zero.json", "Toastee Zero.craft.json"}
+    assert (w.proj / "verdicts" / "Toastee Zero.json").exists() and (w.tmp / "snapshots" / "Toastee Zero").is_dir()
+    assert '["Toastee Zero"]' in (w.proj / "WowLink" / "Inbox.lua").read_text(encoding="utf-8")
+    assert w.login("Toastee", "Zero", "Warrior", 50).WowLink.goal.title == "Pirates", "and under the full name"
+
+    # alts sharing a first name, with a record from before that belongs to the Druid
+    w = World()
+    w.login("Mira", None, "Druid", 60)
+    w.tool("wl.py", "goal", "Mira", "-", stdin=goal_json("Druid things", "Shift"))
+    g = w.login("Mira", "Dawnfield", "Shaman", 14)
+    assert set(g.WowLinkDB.chars.keys()) == {"Mira", "Mira Dawnfield"}, "the Shaman doesn't take the Druid's record"
+    assert g.WowLink.goal is None, "or its goal"
+    g = w.login("Mira", "Ashgrove", "Druid", 60)
+    assert set(g.WowLinkDB.chars.keys()) == {"Mira Ashgrove", "Mira Dawnfield"}
+    assert "ambiguous" in w.tool("wl.py", "goal", "Mira", "-", ok=False, stdin=goal_json("x", "y"))
+    assert (w.goals / "Mira.json").exists(), "an ambiguous goal file stays put"
+    w.tool("wl.py", "goal", "mira dawnfield", "-", stdin=goal_json("Shaman things", "Totem"))
+    assert w.login("Mira", "Dawnfield", "Shaman", 14).WowLink.goal.title == "Shaman things"
+    assert w.login("Mira", "Ashgrove", "Druid", 60).WowLink.goal is None
+    print("full names: ok")
+
+
+def bridge():
+    w, me = World(), "Mira Dawnfield"
+    w.login("Mira", "Ashgrove", "Druid", 60)
+    w.login("Mira", "Dawnfield", "Shaman", 14)
+    w.tool("wl.py", "goal", me, "-", stdin=goal_json("Barrens", "Zhevra", {"text": "Hit 14", "check": {"level": 14}}, "Raptors"))
+    w.login("Mira", "Dawnfield", "Shaman", 14)
+
+    w.spin("a", "mira dawnfield", "level", gain=2, label="Level |cffff0000up|r")
+    w.spin("b", me, "manual", text="Win a duel")
+    w.spin("bad-name", "Mira Dawnfiel", "level", gain=1)
+    w.spin("ambiguous", "Mira", "level", gain=1)
+    w.spin("capped", "Mira Ashgrove", "level", gain=1)
+    w.spin("odd", me, "dance")
+    with open(w.box / "spinlog.txt", "a", encoding="utf-8") as fh:
+        fh.write('not json\n{"v":1,"id":"half","character":"Mira Dawnfield","type":"le')
+    got, lines = w.bridge()
+    st = dict(got)
+    assert st["a"] == "accepted" and st["b"] == "queued" and "half" not in st, got
+    assert all(st[k] == "rejected" for k in ("bad-name", "ambiguous", "capped", "odd")), got
+    assert sum(k.startswith("line-") for k in st) == 1, got
+    assert next(r for r in lines if r["id"] == "a")["target"] == 16
+    goal = w.goal(me)
+    assert goal["title"] == "Barrens" and len(goal["steps"]) == 4 and goal["steps"][3]["wheel"] == "a", goal
+    assert goal["steps"][3]["text"] == "Wheel: Reach level 16" and "|" not in goal["steps"][3]["detail"]
+    with open(w.box / "spinlog.txt", "a", encoding="utf-8", newline="") as fh:
+        fh.write('vel","target":5}\n')
+    assert w.bridge()[0] == [("half", "rejected")], "a line counts once it's finished (and 14 is past 5)"
+    assert w.bridge()[0] == [], "nothing new, nothing written"
+
+    g = w.login("Mira", "Dawnfield", "Shaman", 15)
+    done = g.WowLink.char.goalState.done
+    assert done[2] and not done[4], "progress on the other steps is kept"
+    got, lines = w.bridge()
+    assert got == [("a", "progress")] and lines[0]["current"] == 15, lines
+
+    # a coach replaces the goal: the unfinished spin goes back on
+    w.tool("wl.py", "goal", me, "-", stdin=goal_json("Stonetalon", "Fly there"))
+    assert w.bridge()[0] == [] and [s.get("wheel") for s in w.goal(me)["steps"]] == [None, "a"]
+
+    g = w.login("Mira", "Dawnfield", "Shaman", 16)
+    assert g.WowLink.goal.title == "Stonetalon" and g.WowLink.char.goalState.done[2], "it ticks itself"
+    got, _ = w.bridge()
+    assert got == [("a", "complete"), ("b", "accepted")], got
+    assert w.bridge()[0] == [], "complete is reported once"
+    (w.box / "bridge-state.json").unlink()
+    got, _ = w.bridge()
+    assert ("a", "complete") not in got and "a" not in dict(got), "even if the state file is lost"
+    w.login("Mira", "Dawnfield", "Shaman", 16, saved=False)
+    n = next(i for i, s in enumerate(w.goal(me)["steps"], 1) if s.get("wheel") == "b")
+    w.g.WowLink.ToggleStep(w.g.WowLink, n)
+    w.logout()
+    assert w.bridge()[0] == [("b", "complete")], "a clicked step counts"
+
+    # a new spin must not inherit an old tick
+    w.spin("c", me, "manual", text="Fish up a boot")
+    assert w.bridge()[0] == [("c", "accepted")]
+    w.login("Mira", "Dawnfield", "Shaman", 16)
+    assert w.bridge()[0] == [], "not done yet"
+    with open(w.box / "spinlog.txt", "a", encoding="utf-8", newline="") as fh:
+        fh.write('{"v":1,"id":"c","type":"cancel"}\n')
+    st = dict(w.bridge()[0])
+    assert st["c"] == "cancelled" and not any(s.get("wheel") == "c" for s in w.goal(me)["steps"]), st
+
+    # a full goal: finished steps make room, 12 open ones don't
+    w.tool("wl.py", "goal", me, "-", stdin=goal_json("Full", *[f"Step {i}" for i in range(12)]))
+    w.spin("d", me, "money", copper=20000)
+    assert w.bridge()[0] == [("d", "queued")]
+    w.login("Mira", "Dawnfield", "Shaman", 16, saved=False)
+    w.g.WowLink.ToggleStep(w.g.WowLink, 1)
+    w.logout()
+    assert w.bridge()[0] == [("d", "accepted")]
+    goal = w.goal(me)
+    assert len(goal["steps"]) == 12 and goal["steps"][0]["text"] == "Step 1" and goal["steps"][-1]["wheel"] == "d"
+    g = w.login("Mira", "Dawnfield", "Shaman", 16)
+    assert not any(g.WowLink.char.goalState.done[i] for i in range(1, 13)), "the open steps are still open"
+
+    # a character with no goal gets one, and the test-spin command works
+    w.tool("bridge.py", "spin", "Mira Ashgrove", "skill", "skill=Fishing", "target=300", "label=Fish")
+    got, _ = w.bridge()
+    assert [s for _, s in got] == ["accepted"] and w.goal("Mira Ashgrove")["title"] == "Legacy Project Wheel"
+    assert "accepted: Mira Ashgrove: Wheel: Fishing to 300" in w.tool("bridge.py", "status")
+    w.tool("wl.py", "check")
+    print("spin bridge: ok")
+
+
+if __name__ == "__main__":
+    names()
+    bridge()
+    print("ALL OK")

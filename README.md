@@ -49,6 +49,7 @@ once into a ChatGPT Project (or custom GPT) or a Claude Project's instructions, 
 | `/wl note <text>` | Leave a note for your AI, like "stuck finding the Defias hideout". It goes into the next report. `/wl note` lists notes, `/wl note clear` wipes them. |
 | `/wl way` | Set the waypoint for the current step. `/wl autoway` turns automatic waypoints off or on. |
 | `/wl tomtom` | With [TomTom](https://www.curseforge.com/wow/addons/tomtom) installed, waypoints use its GPS-style arrow (on by default). This switches between TomTom and the game's own map pin. |
+| `/wl nodes` | Show or hide the mining spots you've gathered before on the world map and minimap, even when no node is up (on by default). `/wl nodes herbs` does the same for herbs (off by default). Needs [TomTom](https://www.curseforge.com/wow/addons/tomtom) or another addon that includes HereBeDragons. |
 | `/wl` | Show or hide the panel. `/wl lock`, `/wl unlock`, `/wl reset` for its position. |
 
 **Works with (optional):** [TomTom](https://www.curseforge.com/wow/addons/tomtom) for a GPS-style arrow to each step, and
@@ -70,7 +71,7 @@ game's **live chat and combat logs**: loot as it drops, and what killed you.
    and links the addon into AddOns. (If you already installed the addon-only zip, it updates that
    copy instead.)
 3. Open the folder in your agent and talk. It follows `AGENTS.md`.
-   In game, **[sync]** (`/wl sync`) reloads the UI to swap data with the agent. On a flight it waits for landing (a reload hides the land-early button); `/wl sync!` reloads anyway.
+   In game, **[sync]** (`/wl sync`) reloads the UI to swap data with the agent. On a flight it waits for landing (a reload hides the land-early button); `/wl sync!` reloads anyway, and `/wl flightsync` turns the wait off for good.
 
 ## What gets shared
 
@@ -91,7 +92,8 @@ sites use. Nothing automates play. Your AI's advice is still advice: follow the 
 ## For developers
 
 - `AGENTS.md`: instructions for AI agents, including the goal format.
-- `python tools/wl.py check` and `python tests/harness.py` (both need `pip install lupa`) run the
+- `docs/spin-bridge.md`: `tools/bridge.py`, which turns a stream wheel's spins into goal steps and reports them done.
+- `python tools/wl.py check`, `python tests/harness.py` and `python tests/test_bridge.py` (all need `pip install lupa`) run the
   real addon Lua in Lua 5.1 against a stubbed WoW API, end to end through the Python side.
 
 MIT licensed. Not affiliated with or endorsed by Blizzard Entertainment.

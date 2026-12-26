@@ -22,7 +22,11 @@ in game like a quest in the objective tracker. You are a coach, not a bot.
   lines can be ten minutes or more behind. An old last line doesn't mean logging is off.
 - Players can also paste goals in game from a chat AI (`/wl paste`, stored in SavedVariables).
   The newest goal wins, in game and in `status`; a goal you write with `wl.py goal` replaces a pasted one.
-- Character keys are `Name-Realm`, or just `Name` on clients that report no realm.
+- Character keys are `Name-Realm`, or just `Name` on clients that report no realm. Where characters have surnames
+  (WoW Forever) the key is the full name, `Name Surname`: quote it in commands (`status "Mira Dawnfield"`). The first
+  name alone works when only one character has it. `profiles/<Name>.md` still goes by first name.
+- `tools/bridge.py` turns stream wheel spins into goal steps (`docs/spin-bridge.md`). Steps with a `"wheel"` key are
+  its: keep them, key included, when you revise a goal. If you drop one, the bridge puts it back.
 - Check the game version (`wowlink.json`, or the snapshot) before advising: retail, Classic Era,
   progression Classic and other variants differ a lot in content and items.
 
@@ -45,7 +49,8 @@ in game like a quest in the objective tracker. You are a coach, not a bot.
 | `gear [CHAR]` / `gear CHAR NAME FILE\|-` / `gear CHAR NAME --clear` | Recommended gear sets, up to 2 per character (tank and DPS, heal and damage, feral and balance). FILE is `{"Back": 5542, "Legs": 4242, ...}` with the slot names from `status`'s Equipped list (Finger1/2 and Trinket1/2 match either slot). In game, item tooltips say `Gear set: NAME (Slot)` and `/wl gear` lists what's worn and where the rest is (bags, bank). The addon never equips anything: the player puts the gear on and saves the game's own equipment set. `status` shows each set's progress and whether the game's saved set of the same name still matches. Random-suffix items ("of Magic", "of Power") share one item ID and the suffix decides the stats: give those as `{"id": 4570, "name": "Birchwood Maul of Magic"}` so only that one matches. |
 | `bags` | Every character's worn bags (recorded on each snapshot): name, slots, free slots, fewest total first, with empty bag slots and bags under 10 slots flagged. `status` shows the line too, and `status --full` adds bank bags. Use it to decide who gets new bags. |
 | `find TEXT\|ID [...]` | Which characters hold an item, and where: bags, bank, mailbox (as of the last time each was opened) and worn gear, with the AH price. `TEXT` is part of the name (several words are one name); a number is an item ID. Use it before telling a player to buy something an alt may already have. |
-| `nodes [TEXT] [--herb\|--mining]` | Ore and herb spots the player has gathered (recorded when a Mining or Herb Gathering cast succeeds): node type, zone, map coordinates, times gathered. `TEXT` filters by zone or node name and lists coordinates. Use it to plan gathering routes; coordinates are safe for waypoints. Minimap tracking blips can't be recorded. |
+| `nodes [TEXT] [--herb\|--mining]` | Ore and herb spots the player has gathered (recorded when a Mining or Herb Gathering cast succeeds): node type, zone, map coordinates, times gathered. `TEXT` filters by zone or node name and lists coordinates. Use it to plan gathering routes; coordinates are safe for waypoints. Minimap tracking blips can't be recorded. The addon also pins these spots on the world map and minimap (`/wl nodes` toggles mining, on by default; `/wl nodes herbs` herbs); that needs HereBeDragons, which TomTom includes. |
+| `routes [ZONE] [--to ZONE]` / `routes link A B HOW [NOTE]` | Zone connections for travel advice. The addon records **walked crossings** (last spot in the old zone, first in the new; flights, loading screens and teleports left out) and the **game's own route points** (the zone exit, road or portal the quest arrow routes through, with its label, read for every quest in the log). `routes ZONE` lists them; `--to` finds the shortest path, adding the character's known flight paths and hand-entered links (boats, zeppelins: `routes link`, stored in `routes.json`). Flights, boats and zeppelins are **timed** as the player takes them (boats with the wait at the dock; a crossing made while standing still counts as a ride), and `--to` ranks by minutes: legs marked `not timed` are guesses, so say so. Recorded coordinates are safe for waypoints. Give travel directions from this, not from map art; when nothing is recorded, say so and suggest super-tracking a quest in the target zone so the game's arrow shows the exit. |
 | `quests [TEXT\|ID...]` | Where quests were picked up and handed in, on any character (recorded at accept and turn-in): NPC name and ID, zone, map coordinates. `status` adds the turn-in NPC to quests in the log when any character has handed that quest in, and `done` shows both. Coordinates are where the player stood at the NPC: safe for waypoints. |
 | `runs [CHAR] [TEXT] [--all]` | Dungeon and raid runs: when, level, how long, group (name, level, class), boss kills and wipes (from the game's encounter events; bosses the client sends none for won't show), deaths. A corpse run or reload continues a run. |
 | `done ID...` | Whether quests are turned in, in the log, or neither, and who gives and takes them if seen. |
@@ -75,7 +80,8 @@ in game like a quest in the objective tracker. You are a coach, not a bot.
 - `check` ticks the step automatically once **all** its conditions hold, and the tick is kept after that.
   Conditions: `level`, `quest` (turned in), `questInLog` (picked up or turned in), `item` + `count`,
   `money` (copper), `skill` + `rank` (e.g. `"First Aid"`, 75), `zone` (uiMapID or zone/subzone name),
-  `flight` (part of a flight path's name, e.g. `"Stonard"`; `status` lists the known ones once the player has opened a flight map).
+  `flight` (part of a flight path's name, e.g. `"Stonard"`; `status` lists the known ones once the player has opened a flight map),
+  `rep` + `standing` (faction name as in `status`, and e.g. `"Honored"`; met at that standing or better).
 - `waypoint` uses uiMapID and 0-100 coordinates, like guide coordinates. The current step's waypoint is set
   automatically: TomTom's arrow when TomTom is installed, otherwise the game's map pin and supertrack
   arrow. WowLink removes its own waypoint when the step changes or the goal is done.
@@ -115,6 +121,6 @@ plus the others. The player switches with the tracker's mode link or `/wl mode`;
 
 ## Changing the addon
 
-Run `python tools/wl.py check` and `python tests/harness.py` (both need `pip install lupa`) after
+Run `python tools/wl.py check`, `python tests/harness.py` and `python tests/test_bridge.py` (all need `pip install lupa`) after
 editing any Lua. The harness runs the real addon files in Lua 5.1 against a stubbed WoW API.
 Every API call must be feature-detected: the addon targets retail and the Classic clients.

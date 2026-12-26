@@ -20,3 +20,5 @@ jobs:
         run: python tools/wl.py check
       - name: Harness
         run: python tests/harness.py
+      - name: Full names and spin bridge
+        run: python tests/test_bridge.py

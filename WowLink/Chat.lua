@@ -214,6 +214,10 @@ local function CleanGoal(g)
 				elseif type(s.check.zone) == "string" then c.zone = Fix(s.check.zone); any = true end
 				if type(s.check.skill) == "string" then c.skill = Fix(s.check.skill); any = true end
 				if type(s.check.flight) == "string" and s.check.flight ~= "" then c.flight = Fix(s.check.flight); any = true end
+				if type(s.check.rep) == "string" and s.check.rep ~= "" then
+					c.rep = Fix(s.check.rep); any = true
+					if type(s.check.standing) == "string" then c.standing = Fix(s.check.standing) end
+				end
 				if c.count and not c.item then c.count = nil end
 				if c.rank and not c.skill then c.rank = nil end
 				if any then st.check = c end
@@ -306,7 +310,8 @@ put it in a single ```json block like this (I paste your whole reply back into t
 Rules for the JSON:
 - "check" ticks a step automatically once ALL its conditions are true: level, quest (turned in),
   questInLog (picked up or turned in), item + count, money (copper), skill + rank, zone (uiMapID or
-  zone name), flight (part of a flight path's name, e.g. "Stonard"; my report lists the ones I know).
+  zone name), flight (part of a flight path's name, e.g. "Stonard"; my report lists the ones I know),
+  rep + standing (faction name, and "Friendly", "Honored", "Revered" or "Exalted").
   Leave "check" out and I'll tick the step myself.
 - "waypoint": uiMapID with 0-100 coordinates. Leave it out unless you're sure. Steps with a
   "flight" check get the flight master's position automatically.
@@ -372,6 +377,11 @@ function WL:ExportText(full)
 		if k.cat == "Professions" or k.cat == "Secondary Skills" then prof[#prof + 1] = ("%s %s/%s"):format(k.name, tostring(k.rank), tostring(k.max)) end
 	end
 	if #prof > 0 then w(""); w("Professions: " .. table.concat(prof, ", ")) end
+	local reps = {}
+	for _, r in ipairs(s.reps or {}) do
+		reps[#reps + 1] = ("%s %s %d/%d"):format(r.name, WL.STANDINGS[r.standing] or "?", r.cur or 0, r.max or 0)
+	end
+	if #reps > 0 then w("Reputation: " .. table.concat(reps, ", ")) end
 	if s.talents then
 		w(""); w("Talents:")
 		for _, t in ipairs(s.talents) do
