@@ -36,7 +36,8 @@ Rules for the JSON:
 - "check" ticks a step automatically once ALL its conditions are true: level, quest (turned in),
   questInLog (picked up or turned in), item + count, money (copper), skill + rank, zone (uiMapID or
   zone name), flight (part of a flight path's name, e.g. "Stonard"; my report lists the ones I know),
-  rep + standing (faction name, and "Friendly", "Honored", "Revered" or "Exalted").
+  rep + standing (faction name, and "Friendly", "Honored", "Revered" or "Exalted"),
+  kills (that many creatures killed since the goal was loaded; add zone to count only kills there).
   Leave "check" out and I'll tick the step myself.
 - "waypoint": uiMapID with 0-100 coordinates. Leave it out unless you're sure. Steps with a
   "flight" check get the flight master's position automatically.

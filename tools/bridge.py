@@ -112,6 +112,13 @@ def make_step(spin, c):
         if (s.get("money") or 0) >= target:
             raise Reject("already has that much gold")
         text, check = f"Hold {wl.coins(target)}", {"money": target}
+    elif kind == "kill":
+        target = whole(spin, "count", high=10000)
+        text, check = f"Kill {target} creature{'s' if target > 1 else ''}", {"kills": target}
+        if spin.get("zone") is not None:
+            zone = spin["zone"] if type(spin["zone"]) is int else words(spin, "zone")
+            text += f" in {zone}" if isinstance(zone, str) else f" on map #{zone}"
+            check["zone"] = zone
     elif kind == "manual":
         text, check = words(spin, "text", 90), None
     else:
@@ -132,6 +139,8 @@ def make_step(spin, c):
 def current_value(step, c):
     """Where the character stands on a countable step, as of the last sync."""
     s, k = c.get("snapshot") or {}, step.get("check") or {}
+    if "kills" in k:
+        return min(wl.kill_count(c, {"steps": [step]}, 1), k["kills"])
     if "level" in k:
         return s.get("level")
     if "money" in k:

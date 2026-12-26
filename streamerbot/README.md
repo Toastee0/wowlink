@@ -46,9 +46,9 @@ Before running **Wheel spin**, set these arguments in the same action:
 | Argument | Example |
 |---|---|
 | `spinCharacter` | `Mira Dawnfield` |
-| `spinType` | `level`, `quest`, `item`, `skill`, `rep`, `zone`, `money` or `manual` |
+| `spinType` | `level`, `quest`, `item`, `skill`, `rep`, `zone`, `kill`, `money` or `manual` |
 | `spinLabel` (optional) | `Gain 2 levels` |
-| the type's own fields | `gain` = `2` for `level`; `text` = `Clear Wailing Caverns` for `manual` |
+| the type's own fields | `gain` = `2` for `level`; `count` = `50` and `zone` = `Felwood` for `kill`; `text` = `Clear Wailing Caverns` for `manual` |
 
 All the types and fields are in [docs/spin-bridge.md](../docs/spin-bridge.md).
 

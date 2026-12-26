@@ -1959,8 +1959,105 @@ function WL:UpdateAutoWatch()
 	self.watchingCombat = want and true or false
 end
 
--- c = { level, quest, questInLog, item, count, money, zone, skill, rank, flight, rep, standing }; all given must hold.
-function WL:CheckMet(c)
+-- True while the player is in the zone: a uiMapID (or a map inside it), or a zone or subzone name.
+local function InZone(zone)
+	if type(zone) == "number" then
+		local id = (PlayerMap())
+		for _ = 1, 6 do
+			if not id then break end
+			if id == zone then return true end
+			local mi = MapInfo(id)
+			id = mi and mi.parentMapID
+		end
+		return false
+	end
+	local z = zone:lower()
+	local names = { GetZoneText() or "", GetSubZoneText() or "", GetMinimapZoneText and GetMinimapZoneText() or "" }
+	for _, n in ipairs(names) do if n:lower() == z then return true end end
+	return false
+end
+
+-- Kill counts ("kills" steps), per character in char.kills. A wheel step is counted under its spin's id, so
+-- the count survives the step moving to another goal; other steps under goal id and step number.
+local function KillKey(g, i)
+	local s = g.steps[i]
+	return s.wheel and ("wheel:" .. s.wheel) or (tostring(g.id) .. ":" .. i)
+end
+
+function WL:KillCount(g, i)
+	local e = self.char and self.char.kills and self.char.kills[KillKey(g, i)]
+	return e and e.n or 0
+end
+
+function WL:CountKill()
+	local c, counted = self.char, false
+	if not c then return end
+	for slot, g in pairs(self:Slots()) do
+		local st = self:SlotState(slot, g)
+		for i, s in ipairs(g.steps) do
+			local k = s.check
+			if k and k.kills and not st.done[i] and (not k.zone or InZone(k.zone)) then
+				c.kills = c.kills or {}
+				local key = KillKey(g, i)
+				local e = c.kills[key] or { n = 0 }
+				e.n, e.t = e.n + 1, time()
+				c.kills[key] = e
+				counted = true
+			end
+		end
+	end
+	if counted then self:Refresh(true) end
+end
+
+-- One kill can be announced twice: PARTY_KILL (a killing blow) and the "X dies, you gain N experience" line,
+-- which also covers kills a group mate finished. Neither is enough alone (gray mobs give no experience), so
+-- count whichever comes first and let the other one pass. The combat log itself is closed to addons on the
+-- modern client, and trying to register it raises an error window: don't.
+local KILL_PAIR = 2 -- seconds
+function WL:SeeKill(source)
+	local other = source == "blow" and "xp" or "blow"
+	self.unpaired = self.unpaired or { blow = {}, xp = {} }
+	local now, wait = Now(), self.unpaired[other]
+	while wait[1] and now - wait[1] > KILL_PAIR do table.remove(wait, 1) end
+	if wait[1] then table.remove(wait, 1); return end
+	table.insert(self.unpaired[source], now)
+	while #self.unpaired[source] > 50 do table.remove(self.unpaired[source], 1) end
+	self:CountKill()
+end
+
+local function Secret(v) return issecretvalue and issecretvalue(v) or false end
+
+function WL:KillingBlow(attacker, target)
+	if Secret(attacker) or Secret(target) or type(target) ~= "string" then return end
+	if attacker ~= UnitGUID("player") and attacker ~= UnitGUID("pet") then return end
+	if not (target:find("^Creature") or target:find("^Vehicle")) then return end
+	-- rabbits and the like don't count, when the client can still tell what it was
+	local unit = UnitTokenFromGUID and UnitTokenFromGUID(target) or (UnitGUID("target") == target and "target")
+	if unit and UnitCreatureType then
+		local name, id = UnitCreatureType(unit)
+		if id == 8 or name == "Critter" then return end
+	end
+	self:SeeKill("blow")
+end
+
+-- The words between the mob's name and the number, from the client's own (localized) format string.
+local XP_WORDS
+local function KillXPText(text)
+	if not XP_WORDS then
+		local fmt = COMBATLOG_XPGAIN_FIRSTPERSON or "%s dies, you gain %d experience."
+		XP_WORDS = fmt:match("%%1?%$?s(.-)%%2?%$?d") or " dies, you gain "
+	end
+	return text:find(XP_WORDS, 2, true) ~= nil
+end
+
+function WL:KillXP(text)
+	if Secret(text) or type(text) ~= "string" then return end
+	if KillXPText(text) then self:SeeKill("xp") end
+end
+
+-- c = { level, quest, questInLog, item, count, money, zone, skill, rank, flight, rep, standing, kills };
+-- all given must hold. With kills, zone is where they count; n is the step's count so far.
+function WL:CheckMet(c, n)
 	if type(c) ~= "table" then return false end
 	if c.level and UnitLevel("player") < c.level then return false end
 	if c.quest and not QuestDone(c.quest) then return false end
@@ -1970,24 +2067,8 @@ function WL:CheckMet(c)
 	if c.skill and SkillRank(c.skill) < (c.rank or 1) then return false end
 	if c.flight and not self:KnowsFlight(c.flight) then return false end
 	if c.rep and not self:RepMet(c.rep, c.standing) then return false end
-	if c.zone then
-		if type(c.zone) == "number" then
-			local id, hit = (PlayerMap()), false
-			for _ = 1, 6 do
-				if not id then break end
-				if id == c.zone then hit = true; break end
-				local mi = MapInfo(id)
-				id = mi and mi.parentMapID
-			end
-			if not hit then return false end
-		else
-			local z = c.zone:lower()
-			local names = { GetZoneText(), GetSubZoneText(), GetMinimapZoneText and GetMinimapZoneText() or "" }
-			local hit = false
-			for _, n in ipairs(names) do if n and n:lower() == z then hit = true end end
-			if not hit then return false end
-		end
-	end
+	if c.kills then return (n or 0) >= c.kills end
+	if c.zone and not InZone(c.zone) then return false end
 	return true
 end
 
@@ -2025,7 +2106,7 @@ function WL:EvaluateHidden()
 		if slot ~= self.slot then
 			local st = self:SlotState(slot, g)
 			for i, s in ipairs(g.steps) do
-				if st.done[i] == nil and s.check and self:CheckMet(s.check) then
+				if st.done[i] == nil and s.check and self:CheckMet(s.check, self:KillCount(g, i)) then
 					st.done[i] = { how = "auto", t = time() }
 					self:Log(("Step %d done [%s]: %s"):format(i, slot, s.text or ""))
 					Print(("|cff40ff40Step done|r [%s]: %s"):format(slot, s.text or ""))
@@ -2043,7 +2124,7 @@ function WL:Evaluate()
 	local st = self.char.goalState
 	for i, s in ipairs(g.steps) do
 		-- done[i]: nil = open (auto allowed), table = done, false = unticked by player (auto off)
-		if st.done[i] == nil and s.check and self:CheckMet(s.check) then
+		if st.done[i] == nil and s.check and self:CheckMet(s.check, self:KillCount(g, i)) then
 			st.done[i] = { how = "auto", t = time() }
 			self:Log(("Step %d done: %s"):format(i, s.text or ""))
 			Print("|cff40ff40Step done:|r " .. (s.text or ""))
@@ -2194,7 +2275,7 @@ for _, e in ipairs({ "ADDON_LOADED", "PLAYER_LOGIN", "PLAYER_LOGOUT", "QUEST_LOG
 	"AUCTION_HOUSE_SHOW", "AUCTION_HOUSE_CLOSED", "REPLICATE_ITEM_LIST_UPDATE", "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED",
 	"AUCTION_HOUSE_BROWSE_RESULTS_ADDED", "COMMODITY_SEARCH_RESULTS_UPDATED", "ITEM_SEARCH_RESULTS_UPDATED",
 	"AUCTION_ITEM_LIST_UPDATE", "QUEST_DETAIL", "QUEST_PROGRESS", "QUEST_COMPLETE", "QUEST_GREETING",
-	"GOSSIP_SHOW", "PLAYER_ENTERING_WORLD", "ENCOUNTER_END", "SUPER_TRACKING_CHANGED" }) do Reg(e) end
+	"GOSSIP_SHOW", "PLAYER_ENTERING_WORLD", "ENCOUNTER_END", "SUPER_TRACKING_CHANGED", "PARTY_KILL", "CHAT_MSG_COMBAT_XP_GAIN" }) do Reg(e) end
 
 ev:SetScript("OnEvent", function(_, event, a1, a2, a3, a4, a5)
 	if event == "PLAYER_ENTERING_WORLD" then
@@ -2213,6 +2294,12 @@ ev:SetScript("OnEvent", function(_, event, a1, a2, a3, a4, a5)
 	elseif event == "QUEST_DETAIL" or event == "QUEST_PROGRESS" or event == "QUEST_COMPLETE"
 		or event == "QUEST_GREETING" or event == "GOSSIP_SHOW" then
 		pcall(WL.SeeQuestNPC, WL)
+		return
+	elseif event == "PARTY_KILL" then
+		pcall(WL.KillingBlow, WL, a1, a2)
+		return
+	elseif event == "CHAT_MSG_COMBAT_XP_GAIN" then
+		pcall(WL.KillXP, WL, a1)
 		return
 	elseif event == "UNIT_SPELLCAST_SENT" then
 		if a1 == "player" then pcall(WL.GatherSent, WL, a1, a2, a3, a4) end

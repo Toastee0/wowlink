@@ -46,6 +46,7 @@ treated as still being written). Each file has one writer. Ignore fields you don
 | `skill` | `skill`, `target` | e.g. `"Fishing"`, 150 |
 | `rep` | `faction`, `standing` | e.g. `"Ratchet"`, `"Honored"` |
 | `zone` | `zone` | the zone or subzone is entered (name, or uiMapID) |
+| `kill` | `count`, `zone` (optional: name or uiMapID) | that many creatures are killed, e.g. 50 in `"Felwood"`. Counts from when the step loads in game: your killing blows, your pet's, and group kills that give you experience |
 | `money` | `copper` | that much is held in total |
 | `manual` | `text` | the player clicks the step. Use it for dungeons and bosses |
 

@@ -628,7 +628,15 @@ def stale_goal(goal, st, c):
     return out
 
 
-def fmt_steps(goal, st):
+def kill_count(c, goal, i):
+    """Kills counted for step i (from 1) of a goal, as of the last sync. Same keys as KillKey in Core.lua."""
+    step = goal["steps"][i - 1]
+    key = f"wheel:{step['wheel']}" if step.get("wheel") else f"{goal.get('id')}:{i}"
+    kills = c.get("kills")
+    return int(((kills if isinstance(kills, dict) else {}).get(key) or {}).get("n") or 0)
+
+
+def fmt_steps(goal, st, c=None):
     done = st.get("done") or {}
     if isinstance(done, list):
         done = {str(i + 1): v for i, v in enumerate(done)}
@@ -644,7 +652,9 @@ def fmt_steps(goal, st):
             mark, first = "[>] current", False
         else:
             mark = "[ ]"
-        lines.append(f"  {i}. {mark} {step['text']}")
+        need = (step.get("check") or {}).get("kills")
+        count = f" ({min(kill_count(c or {}, goal, i), need)}/{need} kills)" if need and not d else ""
+        lines.append(f"  {i}. {mark} {step['text']}{count}")
     return lines
 
 
@@ -809,7 +819,7 @@ def cmd_status(args):
         synced = st.get("id") == goal.get("id")
         w(f"## Current goal{f' [{slot}]' if multi else ''} #{goal['id']}: {goal['title']}  (written {ago(goal.get('updated'))}"
           + (f", in game since {ago(st.get('received'))})" if synced else ", NOT in game yet: player needs /wl sync)"))
-        for line in fmt_steps(goal, st if synced else {}):
+        for line in fmt_steps(goal, st if synced else {}, c):
             w(line)
         if synced and st.get("completed"):
             w(f"  GOAL COMPLETE {ago(st['completed'])}")
@@ -828,7 +838,7 @@ def cmd_status(args):
         w(f"\n## Other goal [{other}] #{og['id']}: {og['title']}  ({ndone}/{len(og['steps'])} done"
           + ("" if osynced else ", not opened in game yet") + "; the player switches with the tracker's mode link)")
         if "--full" in args:
-            for line in fmt_steps(og, ost if osynced else {}):
+            for line in fmt_steps(og, ost if osynced else {}, c):
                 w(line)
 
     notes = c.get("notes") or []
@@ -1382,7 +1392,7 @@ DMG_EVENTS = ("SWING_DAMAGE", "RANGE_DAMAGE", "SPELL_DAMAGE", "SPELL_PERIODIC_DA
 
 def parse_combat_line(line):
     import csv
-    m = re.match(r"(\d+)/(\d+)/(\d+) (\d+):(\d+):(\d+)(?:\.\d+)?\s+(.*)", line)
+    m = re.match(r"(\d+)/(\d+)/(\d+) (\d+):(\d+):(\d+)(?:\.\d+)?(?:[+-]\d+)?\s+(.*)", line)
     if not m:
         return None
     mo, d, y, h, mi, s = map(int, m.groups()[:6])
@@ -1422,7 +1432,10 @@ def cmd_combat(args):
             spell = f[10] if ev.startswith(("SPELL", "RANGE")) and len(f) > 10 else ("melee" if ev == "SWING_DAMAGE" else f[9])
             base = 9 if ev == "SWING_DAMAGE" else (10 if ev == "ENVIRONMENTAL_DAMAGE" else 12)
             if len(f) > base + 17 and re.match(r"(Player|Creature|Pet|Vehicle|0000)", f[base] or ""):
-                base += 17  # advanced combat logging inserts unit info before the amount
+                # advanced combat logging inserts unit info before the amount: 17 fields or, on newer clients, 19.
+                # It ends x, y, map, facing, level, and x is the first one with decimals.
+                x = next((i for i in range(base + 8, min(base + 17, len(f))) if "." in f[i]), base + 12)
+                base = x + 5
             amt = f[base] if len(f) > base else "?"
             try:
                 taken += int(amt)
@@ -1484,7 +1497,7 @@ def cmd_verdict(args):
 
 CHECK_TYPES = {"level": int, "quest": int, "questInLog": int, "item": int, "count": int, "money": int,
                "zone": (int, str), "skill": str, "rank": int, "flight": str,
-               "rep": str, "standing": str}
+               "rep": str, "standing": str, "kills": int}
 STANDINGS = ["Hated", "Hostile", "Unfriendly", "Neutral", "Friendly", "Honored", "Revered", "Exalted"]
 
 
@@ -1543,6 +1556,8 @@ def validate(g):
                 errs.append(f"{w}.check.count needs item")
             if "rank" in s["check"] and "skill" not in s["check"]:
                 errs.append(f"{w}.check.rank needs skill")
+            if isinstance(s["check"].get("kills"), int) and s["check"]["kills"] < 1:
+                errs.append(f"{w}.check.kills must be 1 or more")
             if "standing" in s["check"]:
                 if "rep" not in s["check"]:
                     errs.append(f"{w}.check.standing needs rep")

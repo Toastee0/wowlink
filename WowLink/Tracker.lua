@@ -134,7 +134,11 @@ local function DescribeCheck(c)
 	if c.item then parts[#parts + 1] = ("have %d of item #%d"):format(c.count or 1, c.item) end
 	if c.money then parts[#parts + 1] = "have " .. GetCoinText(c.money) end
 	if c.skill then parts[#parts + 1] = ("%s %d"):format(c.skill, c.rank or 1) end
-	if c.zone then parts[#parts + 1] = "be in " .. tostring(c.zone) end
+	if c.kills then
+		parts[#parts + 1] = ("kill %d creatures%s"):format(c.kills, c.zone and (" in " .. tostring(c.zone)) or "")
+	elseif c.zone then
+		parts[#parts + 1] = "be in " .. tostring(c.zone)
+	end
 	if c.flight then parts[#parts + 1] = "learn the " .. c.flight .. " flight path" end
 	if c.rep then parts[#parts + 1] = ("be %s with %s"):format(c.standing or "Friendly", c.rep) end
 	return table.concat(parts, ", ")
@@ -239,7 +243,9 @@ function WL:Render()
 			if not collapsed or isCur then
 				local r = GetRow(i)
 				r.index = i
-				r.text:SetText(s.text or "")
+				local count = s.check and s.check.kills and not isDone
+					and (" |cffffd100(%d/%d)|r"):format(math.min(self:KillCount(g, i), s.check.kills), s.check.kills) or ""
+				r.text:SetText((s.text or "") .. count)
 				if isDone then
 					r.mark:SetText(CHECK)
 					r.text:SetTextColor(0.5, 0.5, 0.5)

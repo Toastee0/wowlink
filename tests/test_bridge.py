@@ -94,6 +94,65 @@ def goal_json(title, *steps):
     return json.dumps({"title": title, "steps": [s if isinstance(s, dict) else {"text": s} for s in steps]})
 
 
+def kills():
+    """A "kill 50 in Felwood" spin counts by itself in game."""
+    w, me = World(), "Mira Dawnfield"
+    w.login("Mira", "Dawnfield", "Hunter", 50)
+    w.tool("wl.py", "goal", me, "-", stdin=goal_json("Felwood", "Fly there",
+                                                     {"text": "Any three", "check": {"kills": 3}}))
+    w.spin("k", me, "kill", count=5, zone="Felwood")
+    w.spin("none", me, "kill", zone="Felwood")
+    assert dict(w.bridge()[0]) == {"k": "accepted", "none": "rejected"}
+    assert w.goal(me)["steps"][2]["text"] == "Wheel: Kill 5 creatures in Felwood"
+
+    def play(lua):
+        w.login("Mira", "Dawnfield", "Hunter", 50, saved=False)
+        w.lua.execute('''
+          GetTime = function() return CLOCK end
+          CLOCK = 1000
+          UnitGUID = function(u) return ({ player = "Player-1-ME", pet = "Pet-0-1-PET", target = TARGET })[u] end
+          UnitCreatureType = function() return KIND, KIND == "Critter" and 8 or 1 end
+          SERIAL = 0
+          local function mob() SERIAL = SERIAL + 1; return "Creature-0-1-1-1-99-" .. SERIAL end
+          function BLOW(who, target) FIRE("PARTY_KILL", who or "Player-1-ME", target or mob()) end
+          function XP(name) FIRE("CHAT_MSG_COMBAT_XP_GAIN", (name or "Felpaw Wolf") .. " dies, you gain 90 experience. (+45 exp Rested bonus)") end
+          function WAIT() CLOCK = CLOCK + 10 end
+          STATE.zone = "Felwood"''')
+        w.lua.execute(lua)
+        g = w.g.WowLink
+        got = (g.KillCount(g, g.goal, 2), g.KillCount(g, g.goal, 3))
+        w.logout()
+        return got
+
+    assert play("BLOW(); XP()") == (1, 1), "one kill, announced twice"
+    assert play("XP(); BLOW(); WAIT(); BLOW()") == (3, 3), "either order; the second gave no experience"
+    st = w.lua.globals().WowLink.char.goalState.done
+    assert st[2] and not st[3], "the step without a zone is done at three"
+    assert w.bridge()[0] == [("k", "progress")]
+    assert "Wheel: Kill 5 creatures in Felwood (3/5 kills)" in w.tool("wl.py", "status", me)
+    # none of these count
+    assert play('''
+      STATE.zone = "Ashenvale"; BLOW(); XP(); WAIT(); STATE.zone = "Felwood"
+      BLOW("Player-1-FRIEND"); WAIT()
+      BLOW(nil, "Player-1-ENEMY"); WAIT()
+      FIRE("CHAT_MSG_COMBAT_XP_GAIN", "You gain 1600 experience."); WAIT()
+      TARGET, KIND = "Creature-0-1-1-1-721-RABBIT", "Critter"; BLOW(nil, TARGET); TARGET, KIND = nil, nil; WAIT()
+      issecretvalue = function() return true end; BLOW(); XP(); issecretvalue = nil''')[1] == 3
+    # a coach's rewrite moves the step to another goal: the count stays
+    w.tool("wl.py", "goal", me, "-", stdin=goal_json("Winterspring", "Fly on"))
+    w.bridge()
+    w.login("Mira", "Dawnfield", "Hunter", 50, saved=False)
+    g = w.g.WowLink
+    assert g.goal.title == "Winterspring" and g.KillCount(g, g.goal, 2) == 3, "the spin keeps its count"
+    w.lua.execute('''GetTime = function() return 5000 end; STATE.zone = "Felwood"
+      UnitGUID = function(u) return u == "pet" and "Pet-0-1-PET" or "Player-1-ME" end
+      FIRE("PARTY_KILL", "Pet-0-1-PET", "Creature-0-1-1-1-99-A"); FIRE("PARTY_KILL", "Pet-0-1-PET", "Creature-0-1-1-1-99-B")''')
+    assert g.char.goalState.done[2], "two by the pet make five: it ticks itself"
+    w.logout()
+    assert w.bridge()[0] == [("k", "complete")]
+    print("kill counts: ok")
+
+
 def names():
     w = World()
     # an existing player, keyed by first name before surnames were read
@@ -227,4 +286,5 @@ def bridge():
 if __name__ == "__main__":
     names()
     bridge()
+    kills()
     print("ALL OK")
