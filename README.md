@@ -92,6 +92,7 @@ sites use. Nothing automates play. Your AI's advice is still advice: follow the 
 ## For developers
 
 - `AGENTS.md`: instructions for AI agents, including the goal format.
+- `streamerbot/README.md`: set up a stream wheel with Streamer.bot, step by step.
 - `docs/spin-bridge.md`: `tools/bridge.py`, which turns a stream wheel's spins into goal steps and reports them done.
 - `python tools/wl.py check`, `python tests/harness.py` and `python tests/test_bridge.py` (all need `pip install lupa`) run the
   real addon Lua in Lua 5.1 against a stubbed WoW API, end to end through the Python side.

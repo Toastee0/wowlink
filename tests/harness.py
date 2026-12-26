@@ -695,7 +695,7 @@ def main():
       WowLink.groundTicks = 0; TAXI = true; tick(20); TAXI = false; tick(3)   -- no takeoff seen: not timed
       GetUnitSpeed = function() return SPEED end
       SPEED = 7; ROUTE.map, ROUTE.x = 1436, 0.10; tick(2)
-      SPEED = 0; tick(30)                                   -- a minute on the dock
+      SPEED = 0; tick(1); ROUTE.x = 0.12; tick(29)          -- a minute on the dock, with a step between two samples
       for i = 1, 40 do ROUTE.x = 0.10 + i / 200; tick(1) end
       ROUTE.map = 1433
       for i = 1, 40 do ROUTE.x = 0.50 + i / 200; tick(1) end
@@ -833,6 +833,13 @@ def main():
     assert "About " in out and " min" in out, out
     assert "1. Westfall -> Redridge Mountains: walked: Westfall 2.3, 45.7" in out, out
     run_wl(["routes", "link", "Redridge Mountains", "Durotar", "boat (test)"])
+    run_wl(["routes", "node", "Red Dock", "Redridge Mountains", "1433", "20.5", "60"])
+    run_wl(["routes", "node", "Pale Dock", "Tirisfal Glades", "1420", "60", "60", "test"])
+    run_wl(["routes", "link", "Red Dock", "Pale Dock", "boat (dock)"])
+    out = run_wl(["routes", "west", "--to", "tirisfal"])
+    assert "-> Red Dock: Red Dock: Redridge Mountains 20.5, 60.0 [map 1433]" in out and "boat (dock)" in out, out
+    assert "Pale Dock: Tirisfal Glades" in run_wl(["routes", "tirisfal"]), "a zone lists its places"
+    assert "1 node(s) and 1 link(s)" in run_wl(["routes", "unnode", "Red Dock"])
     out = run_wl(["routes", "west", "--to", "durotar"])
     assert "2 leg(s)" in out and "2. Redridge Mountains -> Durotar: boat (test)" in out, out
     out = run_wl(["quests"])

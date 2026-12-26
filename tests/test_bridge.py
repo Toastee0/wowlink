@@ -210,6 +210,17 @@ def bridge():
     assert [s for _, s in got] == ["accepted"] and w.goal("Mira Ashgrove")["title"] == "Legacy Project Wheel"
     assert "accepted: Mira Ashgrove: Wheel: Fishing to 300" in w.tool("bridge.py", "status")
     w.tool("wl.py", "check")
+
+    # installed from CurseForge: a copy of the addon in the game folder, whose updates bring an empty Inbox.lua
+    game = w.tmp / "Interface" / "AddOns" / "WowLink"
+    shutil.copytree(ADDON, game)
+    empty = "WowLink_Inbox = {\n}\n\nWowLink_Items = {\n}\n"
+    (game / "Inbox.lua").write_text(empty, encoding="utf-8")
+    assert w.bridge()[0] == [], "nothing new to report"
+    text = (game / "Inbox.lua").read_text(encoding="utf-8")
+    assert "Wheel: Fishing to 300" in text, "the bridge puts the goals back after an addon update"
+    w.bridge()
+    assert (game / "Inbox.lua").read_text(encoding="utf-8") == text, "and then leaves it alone"
     print("spin bridge: ok")
 
 

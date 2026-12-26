@@ -1316,6 +1316,7 @@ end
 -- (flying, riding), so a /reload in the air doesn't lose it. Records only; the hooks run after the
 -- game's own functions and never call them.
 local RIDE_IDLE_TICKS = 30 -- a minute without being carried: the ride is over
+local RIDE_RESTART_TICKS = 3 -- this long at rest before leaving the zone: it hadn't left yet
 
 local function SaveTrip(kind, from, to, secs, by, wait, fromPos, toPos)
 	WowLinkDB.trips = WowLinkDB.trips or {}
@@ -1397,6 +1398,9 @@ function WL:TrackRide(now, taxi)
 		else carried = otherContinent or a.map ~= b.map or a.x ~= b.x or a.y ~= b.y end
 	end
 	if carried then
+		-- A few steps between two samples while boarding look like being carried. If it then stood
+		-- still in the same zone, that was no departure: this is.
+		if r and r.map == r.toMap and (r.idle or 0) >= RIDE_RESTART_TICKS then r = nil end
 		if not r then
 			r = { by = self.key, start = now - POS_TICK, zone = a.zone, map = a.map, x = Round1(a.x), y = Round1(a.y) }
 			local wait = self.movedAt and r.start - self.movedAt

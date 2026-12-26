@@ -14,7 +14,9 @@ can't see progress.
 
 ## Setup (on the PC that plays the game)
 
-1. Python 3.9 or newer, and WowLink from GitHub: `python tools/wl.py setup`.
+1. Python 3.9 or newer, and WowLink 1.4.0 or newer from GitHub: `python tools/wl.py setup`. If the addon came from
+   CurseForge, setup uses that copy. When CurseForge updates it, the bridge writes your goals to it again; if the
+   bridge isn't running, `python tools/wl.py render` does the same.
 2. Log in to each character the wheel can pick and type `/wl sync` once.
 3. `python tools/bridge.py` and leave it running. It prints the folder it watches,
    `%LOCALAPPDATA%\WowLink\bridge\` unless you pass `--dir FOLDER`.

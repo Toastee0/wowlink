@@ -324,7 +324,20 @@ class Bridge:
 
     # -------- one pass
 
+    @staticmethod
+    def restore_inbox():
+        """An addon update (the CurseForge app's, say) puts back the empty Inbox.lua it ships with. Write the
+        goals again."""
+        if not wl.goal_files():
+            return
+        p = wl.inbox_path()
+        text = p.read_text(encoding="utf-8") if p.exists() else ""
+        if not re.search(r"^WowLink_Inbox = \{\s*[^\s}]", text, re.M):
+            wl.render_inbox()
+            print(f"{time.strftime('%H:%M:%S')} the addon was updated: goals written to it again", flush=True)
+
     def step(self):
+        self.restore_inbox()
         self.take_spins()
         waiting = [e for e in self.spins.values() if e["status"] not in FINAL]
         if not waiting:
@@ -380,7 +393,7 @@ class Bridge:
     def stamp(self):
         """Changes when there may be something to do."""
         out = []
-        for p in (self.spinlog, wl.saved_vars_path(), wl.GOALS):
+        for p in (self.spinlog, wl.saved_vars_path(), wl.GOALS, wl.inbox_path()):
             if p and p.exists():
                 st = p.stat()
                 out.append((str(p), st.st_mtime_ns, st.st_size))

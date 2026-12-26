@@ -1960,14 +1960,25 @@ FLIGHT_ZONE_ALIASES = {"stranglethorn": "Stranglethorn Vale", "tirisfal": "Tiris
                        "thousand needles": "Thousand Needles", "eastern plaguelands": "Eastern Plaguelands"}
 
 
+def load_routes():
+    return json.loads(ROUTES_FILE.read_text(encoding="utf-8")) if ROUTES_FILE.exists() else {}
+
+
 def load_links():
-    if ROUTES_FILE.exists():
-        return json.loads(ROUTES_FILE.read_text(encoding="utf-8")).get("links") or []
-    return []
+    return load_routes().get("links") or []
+
+
+def load_nodes():
+    """Hand-entered places inside a zone (a zeppelin tower, a dock) that links can end at."""
+    return load_routes().get("nodes") or []
+
+
+def save_routes(**parts):
+    ROUTES_FILE.write_text(json.dumps({**load_routes(), **parts}, indent=1, ensure_ascii=False), encoding="utf-8")
 
 
 def save_links(links):
-    ROUTES_FILE.write_text(json.dumps({"links": links}, indent=1, ensure_ascii=False), encoding="utf-8")
+    save_routes(links=links)
 
 
 # Guessed minutes for legs nobody has timed. Only for ranking routes; always shown as guesses.
@@ -2053,10 +2064,17 @@ def route_graph(db, key):
         detail = (f"walked: {a} {s.get('fx')}, {s.get('fy')} -> {b} {s.get('tx')}, {s.get('ty')}"
                   f" [{a} map {r.get('from')} / {b} map {r.get('to')}], crossed {n}x{more}")
         edge(a, b, "walk", detail, GUESS_MIN["walk"])
+    places = {}
+    for p in load_nodes():
+        places[p["name"].lower()] = p["zone"]
+        g[node(p["name"])]["place"] = True
+        edge(p["zone"], p["name"], "place", f"{p['name']}: {p['zone']} {p['x']}, {p['y']} [map {p['map']}]"
+             + (f" ({p['note']})" if p.get("note") else ""), 0.0, guess=False)
     links = load_links()
-    linked = {frozenset((l["a"].lower(), l["b"].lower())) for l in links}
+    zone_of = lambda n: places.get(n.lower(), n)  # rides are recorded by zone
+    linked = {frozenset((zone_of(l["a"]).lower(), zone_of(l["b"]).lower())) for l in links}
     for l in links:
-        m, how, guess = ride_time(l["a"], l["b"], "link")
+        m, how, guess = ride_time(zone_of(l["a"]), zone_of(l["b"]), "link")
         edge(l["a"], l["b"], "link", f"{l.get('how') or 'link'}: {l['a']} <-> {l['b']}"
              + (f" ({l['note']})" if l.get("note") else "") + f" [{how}]", m, guess=guess)
     for (a, b), t in rides.items():
@@ -2094,6 +2112,7 @@ def find_zone(g, text, soft=False):
     if t in g:
         return t
     hits = [k for k in g if t in k]
+    hits = [k for k in hits if not g[k].get("place")] or hits  # a zone before a place named after it
     if len(hits) == 1:
         return hits[0]
     if not hits:
@@ -2104,8 +2123,8 @@ def find_zone(g, text, soft=False):
 
 
 def cmd_routes(args):
-    """routes [ZONE] [--to ZONE] [--char NAME] | routes link A B HOW [NOTE] | routes unlink A B:
-    zone connections from walked crossings, the game's quest-route exits, known flights and
+    """routes [ZONE] [--to ZONE] [--char NAME] | routes link A B HOW [NOTE] | routes unlink A B
+    | routes node NAME ZONE MAP X Y [NOTE] | routes unnode NAME: zone connections from walked crossings, the game's quest-route exits, known flights and
     hand-entered links (boats, zeppelins), and the shortest path between two zones."""
     if args and args[0] == "link":
         if len(args) < 4:
@@ -2114,6 +2133,28 @@ def cmd_routes(args):
         links.append({"a": args[1], "b": args[2], "how": args[3], **({"note": args[4]} if len(args) > 4 else {})})
         save_links(links)
         print(f"Linked {args[1]} <-> {args[2]} ({args[3]}). {len(links)} hand-entered link(s) in routes.json.")
+        return
+    if args and args[0] == "node":
+        try:
+            name, zone, m, x, y = args[1], args[2], int(args[3]), float(args[4]), float(args[5])
+        except (IndexError, ValueError):
+            die('usage: wl.py routes node "NAME" "ZONE" MAPID X Y ["NOTE"]')
+        if not (0 <= x <= 100 and 0 <= y <= 100):
+            die("coordinates are 0-100, like guide coordinates")
+        nodes = [p for p in load_nodes() if p["name"].lower() != name.lower()]
+        nodes.append({"name": name, "zone": zone, "map": m, "x": x, "y": y, **({"note": args[6]} if len(args) > 6 else {})})
+        save_routes(nodes=nodes)
+        print(f"Node {name}: {zone} {x}, {y} [map {m}]. {len(nodes)} node(s) in routes.json; join them with routes link.")
+        return
+    if args and args[0] == "unnode":
+        if len(args) < 2:
+            die('usage: wl.py routes unnode "NAME"')
+        nodes = load_nodes()
+        keep = [p for p in nodes if p["name"].lower() != args[1].lower()]
+        links = [l for l in load_links() if args[1].lower() not in (l["a"].lower(), l["b"].lower())]
+        gone = len(load_links()) - len(links)
+        save_routes(nodes=keep, links=links)
+        print(f"Removed {len(nodes) - len(keep)} node(s) and {gone} link(s) to it.")
         return
     if args and args[0] == "unlink":
         if len(args) < 3:
@@ -2187,7 +2228,9 @@ def cmd_routes(args):
     crossings = [r for r in ((db or {}).get("crossings") or {}).values()
                  if not zone or zone in ((r.get("fromZone") or "").lower(), (r.get("toZone") or "").lower())]
     ex = [e for e in exits if not zone or (e.get("zone") or "").lower() == zone]
-    links = [l for l in load_links() if not zone or zone in (l["a"].lower(), l["b"].lower())]
+    nodes = [p for p in load_nodes() if not zone or zone in (p["zone"].lower(), p["name"].lower())]
+    here = {zone} | {p["name"].lower() for p in nodes}
+    links = [l for l in load_links() if not zone or here & {l["a"].lower(), l["b"].lower()}]
     print(f"# Zone connections{' for ' + g[zone]['name'] if zone else ''}: {len(crossings)} walked, {len(ex)} game route point(s),"
           f" {len(links)} hand-entered. Coordinates are 0-100 on each zone's map.")
     if crossings:
@@ -2202,6 +2245,10 @@ def cmd_routes(args):
             tw = ", ".join(sorted(e.get("toward") or {}))
             print(f"- {e.get('zone')} {e.get('x')}, {e.get('y')} [map {e.get('map')}]: \"{e.get('text') or '?'}\""
                   f"{' toward ' + tw if tw else ''}, seen {ago(e.get('t'))}")
+    if nodes:
+        print("\n## Places (routes.json)")
+        for p in nodes:
+            print(f"- {p['name']}: {p['zone']} {p['x']}, {p['y']} [map {p['map']}]{' (' + p['note'] + ')' if p.get('note') else ''}")
     if links:
         print("\n## Hand-entered (routes.json)")
         for l in links:
@@ -2220,7 +2267,7 @@ def cmd_routes(args):
     if stats and not zone:
         print("\nRecorder: " + ", ".join(f"{k} {v}" for k, v in sorted(stats.items()))
               + " (zone changes kept: walk, ride; dropped: flight, ghost, gap, loading, jump; exitScans = quest-route reads)")
-    if not (crossings or ex or links or trips):
+    if not (crossings or ex or links or trips or nodes):
         print("Nothing recorded yet: the addon records crossings and route points as the player travels; /wl sync to read them.")
 
 
