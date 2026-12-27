@@ -116,6 +116,12 @@ pasteLink:SetPoint("RIGHT", syncLink, "LEFT", -2, 0)
 local copyLink = FootLink("copy", "Copy for your AI",
 	"Copies a report of your progress to paste into ChatGPT, Claude or any AI chat.", function() WL:OpenExport() end)
 copyLink:SetPoint("RIGHT", pasteLink, "LEFT", -2, 0)
+-- Only with the goal loaders wl.py setup adds (see WL:LoadGoals)
+local loadLink = FootLink("read", "Read the newest goal",
+	"Loads the goal your AI agent wrote, without a reload. Your progress is saved for the agent by [sync].",
+	function() WL:LoadGoals() end)
+loadLink:SetPoint("RIGHT", copyLink, "LEFT", -2, 0)
+loadLink:Hide()
 -- Mode switch, shown when there's more than one goal (e.g. quest / craft)
 local modeLink = FootLink("quest", "Switch goal",
 	"Click to show your other goal. Auto mode (/wl automode) switches for you: combat shows the quest goal; resting (inn or city) or opening a crafting profession shows the craft goal.",
@@ -282,12 +288,15 @@ function WL:Render()
 		y = y - 2
 		local names = self:SlotNames()
 		footText:ClearAllPoints()
+		if self.hasLoaders == nil then self.hasLoaders = select(2, self:Loaders()) end
+		if self.hasLoaders then loadLink:Show() end
 		if #names > 1 then
 			modeText:SetText("|cffffd100[" .. tostring(self.slot) .. "]|r")
 			modeLink:SetWidth(modeText:GetStringWidth() + 4)
 			modeLink:Show()
 			footText:SetPoint("LEFT", modeLink, "RIGHT", 2, 0)
-			footText:SetText(g and ("#" .. tostring(g.id) .. ", " .. Ago(g.updated)) or "")
+			-- with [read] there's no room for the age as well
+			footText:SetText(g and ("#" .. tostring(g.id) .. (self.hasLoaders and "" or ", " .. Ago(g.updated))) or "")
 		else
 			modeLink:Hide()
 			footText:SetPoint("LEFT", 0, 0)

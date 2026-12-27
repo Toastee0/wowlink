@@ -16,6 +16,9 @@ in game like a quest in the objective tracker. You are a coach, not a bot.
   A reload saves the snapshot *before* loading new files, so a goal written just before a sync
   shows in game straight away but only appears in the snapshot after the next sync.
   If the snapshot is old and the player is playing, ask them to `/wl sync`.
+- **`/wl read` shows a new goal without a reload.** Setup adds `WowLink_Goal01` to `WowLink_Goal10` beside the addon:
+  load-on-demand addons with a copy of `Inbox.lua`, which `wl.py` rewrites with every goal. Each loads once
+  between reloads. It only brings goals in: the snapshot still needs `/wl sync` or a logout.
 - **Live streams.** The addon turns on Blizzard's own `/chatlog` and `/combatlog`. The game writes
   `Logs/WoWChatLog.txt` and `Logs/WoWCombatLog*.txt` during play, with no sync needed. The game
   buffers both and writes in chunks, and a reload doesn't flush them: in a quiet spot the newest
@@ -121,7 +124,8 @@ plus the others. The player switches with the tracker's mode link or `/wl mode`;
   when one clearly helps. Record lasting build intentions in `profiles/<Name>.md` and read that
   file before advising.
 - Read the player's notes (`/wl note`) and journal before you answer. They show what happened since you last talked.
-- After `wl.py goal` or `verdict`, tell the player to `/wl sync` in game.
+- After `wl.py goal` or `verdict`, tell the player to `/wl read` in game (no reload), or `/wl sync` if the command's
+  output says so or you need fresh progress from them.
 
 ## Changing the addon
 

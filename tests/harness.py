@@ -236,6 +236,98 @@ def run(cmd, env):
     return r.stdout
 
 
+def test_loaders():
+    """/wl read: a goal written during play shows without a reload."""
+    tmp = Path(tempfile.mkdtemp(prefix="wowlink-load-"))
+    proj, flavor = tmp / "proj", tmp / "_retail_"
+    (proj / "tools").mkdir(parents=True)
+    (proj / "WowLink").mkdir()
+    for f in ADDON.glob("*"):
+        if f.name != "Inbox.lua":
+            (proj / "WowLink" / f.name).write_bytes(f.read_bytes())
+    (proj / "WowLink" / "Inbox.lua").write_text("WowLink_Inbox = {}\n", encoding="utf-8")
+    (proj / "tools" / "wl.py").write_bytes((ROOT / "tools" / "wl.py").read_bytes())
+    addons = flavor / "Interface" / "AddOns"
+    addons.mkdir(parents=True)
+    env = dict(os.environ, WOWLINK_WOW_DIR=str(flavor), PYTHONIOENCODING="utf-8")
+
+    def wl(cmd, data=None):
+        r = subprocess.run([sys.executable, str(proj / "tools" / "wl.py")] + cmd, input=data, capture_output=True,
+                           text=True, encoding="utf-8", env=env)
+        assert r.returncode == 0, r.stdout + r.stderr
+        return r.stdout
+
+    def goal(title, *more):
+        return wl(["goal", "Testchar-Realm", "-", *more], json.dumps({"title": title, "steps": [{"text": "Go"}]}))
+
+    def session():
+        lua = lupa.LuaRuntime(unpack_returned_tuples=True)
+        lua.execute(STUBS)
+        g = lua.globals()
+        g.READ = lambda name: (addons / name / "Inbox.lua").read_text(encoding="utf-8")
+        g.EXISTS = lambda name: (addons / name / f"{name}.toc").exists()
+        lua.execute("""
+          LOADED, PRINTED = {}, {}
+          C_AddOns = { IsAddOnLoaded = function(n) return LOADED[n] or false end,
+            GetAddOnInfo = function(n) if EXISTS(n) then return n, n, "", true, "DEMAND_LOADED" end return n, nil, nil, false, "MISSING" end,
+            LoadAddOn = function(n) if LOADED[n] then return true end
+              if DISABLED then return nil, "DISABLED" end
+              LOADED[n] = true; assert(loadstring(READ(n)))(); return true end }
+          DEFAULT_CHAT_FRAME = { AddMessage = function(_, m) PRINTED[#PRINTED + 1] = m end }
+          print = function(m) PRINTED[#PRINTED + 1] = tostring(m) end
+        """)
+        for name in ("Inbox.lua", "Core.lua", "Tracker.lua", "Nodes.lua", "Chat.lua"):
+            lua.execute((proj / "WowLink" / name).read_text(encoding="utf-8"))
+        g.FIRE("ADDON_LOADED", "WowLink")
+        g.FIRE("PLAYER_LOGIN")
+        return lua, g
+
+    def last(g):
+        return g.PRINTED[len(list(g.PRINTED.values()))]
+
+    # without loaders: says so, and the goal command still asks for a sync
+    assert "/wl sync" in goal("Before setup")
+    lua, g = session()
+    g.SlashCmdList.WOWLINK("read")
+    assert "isn't set up" in last(g), last(g)
+
+    wl(["setup", str(tmp), "--copy"])
+    assert len(list(addons.glob("WowLink_Goal*"))) == 10
+    assert "LoadOnDemand: 1" in (addons / "WowLink_Goal01" / "WowLink_Goal01.toc").read_text(encoding="utf-8")
+    proj_inbox, installed = proj / "WowLink" / "Inbox.lua", addons / "WowLink" / "Inbox.lua"
+    proj_inbox.write_bytes(installed.read_bytes())
+    lua, g = session()
+    W, title = g.WowLink, lambda: g.WowLink.goal.title
+    assert title() == "Before setup"
+    g.SlashCmdList.WOWLINK("read")
+    assert title() == "Before setup" and "No newer goal" in last(g), last(g)
+    assert "/wl read" in goal("During play")
+    assert title() == "Before setup"
+    lua.execute("DISABLED = true")
+    g.SlashCmdList.WOWLINK("read")
+    assert title() == "Before setup" and "DISABLED" in last(g), last(g)
+    lua.execute("DISABLED = nil")
+    g.SlashCmdList.WOWLINK("read")
+    assert title() == "During play" and "8 more" in last(g), last(g)
+    wl(["verdict", "Testchar-Realm", "4680", "Vendor: junk"])
+    goal("Mithril", "--slot", "craft")
+    g.SlashCmdList.WOWLINK("read")
+    g.SlashCmdList.WOWLINK("mode craft")
+    assert title() == "Mithril" and g.WowLink_Items["Testchar-Realm"][4680] == "Vendor: junk"
+    for i in range(7):
+        goal(f"Round {i}")
+        g.SlashCmdList.WOWLINK("read")
+    g.SlashCmdList.WOWLINK("mode quest")
+    assert title() == "Round 6"
+    goal("One too many")
+    g.SlashCmdList.WOWLINKREAD("")
+    assert title() == "Round 6" and "has been used" in last(g), last(g)
+    lua.execute("ReloadUI = function() RELOADED = true end")
+    g.SlashCmdList.WOWLINKSYNC("back in town")
+    assert g.RELOADED and "back in town" in [n.text for n in g.WowLinkDB.chars["Testchar-Realm"].notes.values()]
+    print("goal loaders: ok")
+
+
 def main():
     tmp = Path(tempfile.mkdtemp(prefix="wowlink-test-"))
     sv_dir = tmp / "WTF" / "Account" / "TEST" / "SavedVariables"
@@ -1018,6 +1110,7 @@ def main():
     run_wl(["verdict", "Testchar-Realm", "9999", "Sell: long gone"])
     out = run_wl(["verdict", "Testchar-Realm", "--prune"])
     assert "cleared #9999" in out and "1 verdict(s)" in out and "#4680" not in out and "#6087" not in out, out
+    test_loaders()
     print("\nALL OK")
 
 

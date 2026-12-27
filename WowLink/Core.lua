@@ -2179,7 +2179,7 @@ function WL:Evaluate()
 	elseif not st.completed then
 		st.completed = time()
 		self:Log("Goal complete: " .. tostring(g.title))
-		Print("|cffffd100Goal complete:|r " .. tostring(g.title) .. ". Tell your AI, then /wl sync for the next one.")
+		Print("|cffffd100Goal complete:|r " .. tostring(g.title) .. ". /wl sync tells your AI.")
 		if PlaySound and SOUNDKIT and SOUNDKIT.UI_QUEST_ROLLING_FORWARD_01 then pcall(PlaySound, SOUNDKIT.UI_QUEST_ROLLING_FORWARD_01) end
 	end
 	-- When the current step changes, point at its waypoint, or take down the old one
@@ -2251,6 +2251,64 @@ function WL:SetWaypoint(step)
 	local mi = MapInfo(w.map)
 	Print(("Waypoint: %s (%.1f, %.1f in %s)%s"):format(label, w.x, w.y, mi and mi.name or ("map " .. w.map),
 		how and (" - " .. how) or ""))
+end
+
+------------------------------------------------------------------------
+-- Loading a new goal without a reload
+------------------------------------------------------------------------
+
+-- wl.py setup adds WowLink_Goal01, WowLink_Goal02, ... beside the addon: load-on-demand addons holding
+-- nothing but a copy of Inbox.lua, which wl.py rewrites with every goal. The game reads such an addon
+-- from disk when it's loaded, and each loads once per session (a reload makes them all fresh again).
+local LoadAddOnFn = (C_AddOns and C_AddOns.LoadAddOn) or LoadAddOn
+local IsLoadedFn = (C_AddOns and C_AddOns.IsAddOnLoaded) or IsAddOnLoaded
+local AddOnInfoFn = (C_AddOns and C_AddOns.GetAddOnInfo) or GetAddOnInfo
+WL.MAX_LOADERS = 20
+local INBOX_VARS = { "WowLink_Inbox", "WowLink_Items", "WowLink_ItemsUpdated", "WowLink_Loadouts", "WowLink_Written" }
+
+-- Names of the loaders the game knows about and hasn't used yet, and whether there are any at all.
+function WL:Loaders()
+	local left, any = {}, false
+	if not (LoadAddOnFn and IsLoadedFn and AddOnInfoFn) then return left, any end
+	for i = 1, WL.MAX_LOADERS do
+		local name = ("WowLink_Goal%02d"):format(i)
+		local ok, found, _, _, _, reason = pcall(AddOnInfoFn, name)
+		if ok and found and reason ~= "MISSING" then
+			any = true
+			if not IsLoadedFn(name) then left[#left + 1] = name end
+		end
+	end
+	return left, any
+end
+
+function WL:LoadGoals()
+	local left, any = self:Loaders()
+	if not left[1] then
+		Print(any and "Every goal loader has been used since your last reload. /wl sync loads the goal and makes them fresh."
+			or "Loading without a reload isn't set up (python tools/wl.py setup, then restart the game). /wl sync works meanwhile.")
+		return false
+	end
+	local old = {}
+	for _, k in ipairs(INBOX_VARS) do old[k] = _G[k] end
+	local had = tonumber(old.WowLink_Written) or 0
+	_G.WowLink_Written = nil
+	local ok, loaded, reason = pcall(LoadAddOnFn, left[1])
+	local written = tonumber(_G.WowLink_Written)
+	if not (ok and loaded and written) or written <= had then -- failed, or nothing newer: keep what we have
+		for _, k in ipairs(INBOX_VARS) do _G[k] = old[k] end
+		if ok and loaded and written then
+			Print("No newer goal than the one you have. If your AI just wrote one, /wl sync.")
+		else
+			Print("Couldn't load the goal (" .. tostring(ok and (reason or "no goal file") or loaded) .. "). /wl sync works meanwhile.")
+		end
+		return false
+	end
+	self.lastWaypoint = nil
+	self:ClearWaypoint()
+	self:SyncGoalState()
+	self:Refresh(true)
+	Print(("Goals and item notes loaded, no reload needed (%d more before the next /wl sync)."):format(#left - 1))
+	return true
 end
 
 ------------------------------------------------------------------------
@@ -2659,6 +2717,7 @@ end
 local HELP = {
 	"|cffffd100/wl copy|r - copy your progress to paste into ChatGPT, Claude or any AI chat",
 	"|cffffd100/wl paste|r - paste the AI's reply to load its goal",
+	"|cffffd100/wl read|r - for AI agents: load the newest goal without a reload (your progress is only saved for the AI by /wl sync)",
 	"|cffffd100/wl sync [note]|r - for AI agents using tools/wl.py: save progress and load new guidance (reloads UI), with an optional note; /wl sync! also reloads on a flight",
 	"|cffffd100/wl note <text>|r - leave a note for your AI (|cffffd100/wl note|r lists, |cffffd100/wl note clear|r wipes)",
 	"|cffffd100/wl mode [name]|r - switch between your goals (e.g. quest / craft); also the [mode] link on the tracker",
@@ -2675,6 +2734,9 @@ local HELP = {
 }
 
 SLASH_WOWLINK1, SLASH_WOWLINK2 = "/wl", "/wowlink"
+SLASH_WOWLINKREAD1, SLASH_WOWLINKSYNC1 = "/wl_read", "/wl_sync"
+SlashCmdList.WOWLINKREAD = function() SlashCmdList.WOWLINK("read") end
+SlashCmdList.WOWLINKSYNC = function(msg) SlashCmdList.WOWLINK("sync " .. (msg or "")) end
 SlashCmdList.WOWLINK = function(msg)
 	local cmd, rest = (msg or ""):match("^%s*(%S*)%s*(.-)%s*$")
 	cmd = cmd:lower()
@@ -2682,6 +2744,8 @@ SlashCmdList.WOWLINK = function(msg)
 	if cmd == "sync" or cmd == "sync!" then
 		if rest ~= "" then WL:AddNote(rest) end
 		WL:Sync(cmd == "sync!")
+	elseif cmd == "read" or cmd == "load" then
+		WL:LoadGoals()
 	elseif cmd == "copy" or cmd == "export" then
 		WL:OpenExport()
 	elseif cmd == "paste" or cmd == "import" then

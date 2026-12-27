@@ -71,7 +71,9 @@ game's **live chat and combat logs**: loot as it drops, and what killed you.
    and links the addon into AddOns. (If you already installed the addon-only zip, it updates that
    copy instead.)
 3. Open the folder in your agent and talk. It follows `AGENTS.md`.
-   In game, **[sync]** (`/wl sync`) reloads the UI to swap data with the agent. On a flight it waits for landing (a reload hides the land-early button); `/wl sync!` reloads anyway, and `/wl flightsync` turns the wait off for good.
+   In game, **[read]** (`/wl read`) shows a goal the agent just wrote without a reload, up to 10 times
+   between syncs (setup adds the `WowLink_Goal` addons it uses; restart the game once after setup).
+   **[sync]** (`/wl sync`) saves your progress for the agent: it reloads the UI to swap data with the agent. On a flight it waits for landing (a reload hides the land-early button); `/wl sync!` reloads anyway, and `/wl flightsync` turns the wait off for good.
 
 ## What gets shared
 

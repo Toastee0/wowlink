@@ -12,9 +12,12 @@ wheel <- Streamer.bot <- spinquestresults.txt <- tools/bridge.py <- /wl sync <- 
 once to see a new spin and once to report it done. Don't automate the sync. Between syncs the bridge
 can't see progress.
 
+With the goal loaders from `wl.py setup`, `/wl read` shows a new spin without a reload. Reporting it done still
+takes `/wl sync`.
+
 ## Setup (on the PC that plays the game)
 
-1. Python 3.9 or newer, and WowLink 1.5.0 or newer from GitHub: `python tools/wl.py setup`. If the addon came from
+1. Python 3.9 or newer, and WowLink 1.6.0 or newer from GitHub: `python tools/wl.py setup`. If the addon came from
    CurseForge, setup uses that copy. When CurseForge updates it, the bridge writes your goals to it again; if the
    bridge isn't running, `python tools/wl.py render` does the same.
 2. Log in to each character the wheel can pick and type `/wl sync` once.
